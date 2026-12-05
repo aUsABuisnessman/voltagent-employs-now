@@ -1,12 +1,15 @@
 import type { ServerProviderDeps } from "@voltagent/core";
 import type { Logger } from "@voltagent/internal";
 import {
+  createWorkflowControlRequestBody,
+  handleAttachWorkflowStream,
   handleCancelWorkflow,
   handleExecuteWorkflow,
   handleGetWorkflow,
   handleGetWorkflowState,
   handleGetWorkflows,
   handleListWorkflowRuns,
+  handleReplayWorkflow,
   handleResumeWorkflow,
   handleStreamWorkflow,
   handleSuspendWorkflow,
@@ -21,6 +24,8 @@ import {
   WorkflowExecutionRequestSchema,
   WorkflowExecutionResponseSchema,
   WorkflowListSchema,
+  WorkflowReplayRequestSchema,
+  WorkflowReplayResponseSchema,
   WorkflowResponseSchema,
   WorkflowResumeRequestSchema,
   WorkflowResumeResponseSchema,
@@ -31,43 +36,54 @@ import {
 /**
  * Workflow list query parameters schema
  */
-const WorkflowListQuerySchema = t.Object({
-  workflowId: t.Optional(t.String({ description: "Filter by workflow ID" })),
-  status: t.Optional(
-    t.Union(
-      [
-        t.Literal("pending"),
-        t.Literal("running"),
-        t.Literal("success"),
-        t.Literal("error"),
-        t.Literal("suspended"),
-        t.Literal("cancelled"),
-      ],
-      { description: "Filter by execution status" },
+const WorkflowListQuerySchema = t.Object(
+  {
+    workflowId: t.Optional(t.String({ description: "Filter by workflow ID" })),
+    status: t.Optional(
+      t.Union(
+        [
+          t.Literal("pending"),
+          t.Literal("running"),
+          t.Literal("success"),
+          t.Literal("completed"),
+          t.Literal("error"),
+          t.Literal("suspended"),
+          t.Literal("cancelled"),
+        ],
+        { description: "Filter by execution status" },
+      ),
     ),
-  ),
-  limit: t.Optional(
-    t.Number({
-      minimum: 1,
-      maximum: 100,
-      description: "Maximum number of executions to return",
-    }),
-  ),
-  offset: t.Optional(t.Number({ minimum: 0, description: "Number of executions to skip" })),
-});
+    from: t.Optional(
+      t.String({ description: "Filter runs created at or after this ISO timestamp" }),
+    ),
+    to: t.Optional(
+      t.String({ description: "Filter runs created at or before this ISO timestamp" }),
+    ),
+    userId: t.Optional(t.String({ description: "Filter by user ID" })),
+    metadata: t.Optional(
+      t.String({
+        description:
+          'Filter by metadata as a JSON object string (e.g. {"tenantId":"acme"}). You can also use query keys prefixed with metadata., such as metadata.tenantId=acme.',
+      }),
+    ),
+    limit: t.Optional(
+      t.Number({
+        minimum: 1,
+        maximum: 100,
+        description: "Maximum number of executions to return",
+      }),
+    ),
+    offset: t.Optional(t.Number({ minimum: 0, description: "Number of executions to skip" })),
+  },
+  // Required for query params like metadata.tenantId=acme (dot-notation metadata filters).
+  { additionalProperties: true },
+);
 
 /**
  * Workflow ID parameter schema
  */
 const WorkflowIdParam = t.Object({
   id: t.String({ description: "Workflow ID" }),
-});
-
-/**
- * Execution ID parameter schema
- */
-const ExecutionIdParam = t.Object({
-  executionId: t.String({ description: "Workflow execution ID" }),
 });
 
 /**
@@ -215,18 +231,83 @@ export function registerWorkflowRoutes(
     },
   );
 
-  // POST /workflows/executions/:executionId/suspend - Suspend workflow execution
-  app.post(
-    "/workflows/executions/:executionId/suspend",
-    async ({ params, body }) => {
-      const response = await handleSuspendWorkflow(params.executionId, body, deps, logger);
-      if (!response.success) {
-        throw new Error("Failed to suspend workflow");
+  // GET /workflows/:id/executions/:executionId/stream - Attach to existing workflow stream
+  app.get(
+    "/workflows/:id/executions/:executionId/stream",
+    async ({ params, query, headers, set }) => {
+      const lastEventId =
+        (headers as Record<string, string | undefined>)["last-event-id"] ??
+        (headers as Record<string, string | undefined>)["Last-Event-ID"];
+
+      const response = await handleAttachWorkflowStream(
+        params.id,
+        params.executionId,
+        {
+          fromSequence: query.fromSequence,
+          lastEventId,
+        },
+        deps,
+        logger,
+      );
+
+      if (isErrorResponse(response)) {
+        set.status = response.httpStatus || 500;
+        return response;
       }
+
+      set.headers["Content-Type"] = "text/event-stream";
+      set.headers["Cache-Control"] = "no-cache";
+      set.headers.Connection = "keep-alive";
+      set.status = 200;
       return response;
     },
     {
-      params: ExecutionIdParam,
+      params: WorkflowExecutionParams,
+      query: t.Object({
+        fromSequence: t.Optional(
+          t.String({
+            description: "Replay events with sequence greater than this value",
+          }),
+        ),
+      }),
+      response: {
+        404: ErrorSchema,
+        409: ErrorSchema,
+        500: ErrorSchema,
+      },
+      detail: {
+        summary: "Attach to workflow execution stream",
+        description:
+          "Attaches to an active workflow execution stream and supports replay via Last-Event-ID or fromSequence",
+        tags: ["Workflows"],
+      },
+    },
+  );
+
+  // POST /workflows/:id/executions/:executionId/suspend - Suspend workflow execution
+  app.post(
+    "/workflows/:id/executions/:executionId/suspend",
+    async ({ params, body, set }) => {
+      const response = await handleSuspendWorkflow(
+        params.executionId,
+        createWorkflowControlRequestBody(body, params.id),
+        deps,
+        logger,
+      );
+      if (!response.success) {
+        const errorMessage = response.error || "";
+        set.status = errorMessage.includes("not found")
+          ? 404
+          : errorMessage.includes("not supported") || errorMessage.includes("suspendable")
+            ? 400
+            : 500;
+        return response;
+      }
+      set.status = 200;
+      return response;
+    },
+    {
+      params: WorkflowExecutionParams,
       body: WorkflowSuspendRequestSchema,
       response: {
         200: WorkflowSuspendResponseSchema,
@@ -241,25 +322,30 @@ export function registerWorkflowRoutes(
     },
   );
 
-  // POST /workflows/executions/:executionId/cancel - Cancel workflow execution
+  // POST /workflows/:id/executions/:executionId/cancel - Cancel workflow execution
   app.post(
-    "/workflows/executions/:executionId/cancel",
-    async ({ params, body }) => {
-      const response = await handleCancelWorkflow(params.executionId, body, deps, logger);
+    "/workflows/:id/executions/:executionId/cancel",
+    async ({ params, body, set }) => {
+      const response = await handleCancelWorkflow(
+        params.executionId,
+        createWorkflowControlRequestBody(body, params.id),
+        deps,
+        logger,
+      );
       if (!response.success) {
         const errorMessage = response.error || "";
-        if (errorMessage.includes("not found")) {
-          throw new Error("Execution not found");
-        }
-        if (errorMessage.includes("not cancellable")) {
-          throw new Error("Execution is not in a cancellable state");
-        }
-        throw new Error("Failed to cancel workflow");
+        set.status = errorMessage.includes("not found")
+          ? 404
+          : errorMessage.includes("not cancellable")
+            ? 409
+            : 500;
+        return response;
       }
+      set.status = 200;
       return response;
     },
     {
-      params: ExecutionIdParam,
+      params: WorkflowExecutionParams,
       body: WorkflowCancelRequestSchema,
       response: {
         200: WorkflowCancelResponseSchema,
@@ -302,6 +388,42 @@ export function registerWorkflowRoutes(
       detail: {
         summary: "Resume workflow execution",
         description: "Resumes a suspended workflow execution, optionally providing resume data",
+        tags: ["Workflows"],
+      },
+    },
+  );
+
+  // POST /workflows/:id/executions/:executionId/replay - Replay workflow execution from a historical step
+  app.post(
+    "/workflows/:id/executions/:executionId/replay",
+    async ({ params, body, set }) => {
+      const response = await handleReplayWorkflow(
+        params.id,
+        params.executionId,
+        body,
+        deps,
+        logger,
+      );
+      if (!response.success) {
+        set.status = response.httpStatus || 500;
+        return response;
+      }
+      set.status = 200;
+      return response;
+    },
+    {
+      params: WorkflowExecutionParams,
+      body: WorkflowReplayRequestSchema,
+      response: {
+        200: WorkflowReplayResponseSchema,
+        400: ErrorSchema,
+        404: ErrorSchema,
+        500: ErrorSchema,
+      },
+      detail: {
+        summary: "Replay workflow execution from step",
+        description:
+          "Creates a deterministic replay execution from a source run and the selected step ID",
         tags: ["Workflows"],
       },
     },

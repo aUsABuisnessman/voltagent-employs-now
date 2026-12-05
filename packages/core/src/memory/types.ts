@@ -104,6 +104,7 @@ export type MemoryOptions = {};
 export type ConversationTitleConfig = {
   enabled?: boolean;
   model?: AgentModelValue;
+  temperature?: number | null;
   maxOutputTokens?: number;
   maxLength?: number;
   systemPrompt?: string | null;
@@ -148,6 +149,16 @@ export interface WorkflowStateEntry {
       stepExecutionState?: any;
       completedStepsData?: any[];
       workflowState?: Record<string, unknown>;
+      stepData?: Record<
+        string,
+        {
+          input: unknown;
+          output?: unknown;
+          status: "running" | "success" | "error" | "suspended" | "cancelled" | "skipped";
+          error?: unknown;
+        }
+      >;
+      usage?: UsageInfo;
     };
     suspendData?: any;
   };
@@ -179,6 +190,10 @@ export interface WorkflowStateEntry {
   userId?: string;
   /** Conversation ID if applicable */
   conversationId?: string;
+  /** Source execution ID if this run is a replay */
+  replayedFromExecutionId?: string;
+  /** Source step ID used when this run was replayed */
+  replayFromStepId?: string;
   /** Additional metadata */
   metadata?: Record<string, unknown>;
   /** Timestamps */
@@ -193,6 +208,8 @@ export interface WorkflowRunQuery {
   to?: Date;
   limit?: number;
   offset?: number;
+  userId?: string;
+  metadata?: Record<string, unknown>;
 }
 
 // ============================================================================

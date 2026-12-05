@@ -10,6 +10,7 @@ import type { StreamEventType } from "../utils/streams";
 import type { Voice } from "../voice";
 import type { VoltOpsClient } from "../voltops/client";
 import type { DynamicValue, DynamicValueOptions } from "../voltops/types";
+import type { Workspace } from "../workspace";
 import {
   Agent,
   type AgentHooks,
@@ -226,6 +227,7 @@ describe("Agent Type System", () => {
       // Dynamic model function
       const dynamicModelFn: DynamicValue<AgentModelReference> = async (options) => {
         expectTypeOf(options.context).toMatchTypeOf<Map<string | symbol, unknown>>();
+        expectTypeOf(options.headers).toMatchTypeOf<Record<string, string> | undefined>();
         return mockModel;
       };
 
@@ -256,6 +258,7 @@ describe("Agent Type System", () => {
       // Dynamic value function
       const dynamicInstructions: InstructionsDynamicValue = async (options) => {
         expectTypeOf(options).toMatchTypeOf<{ context?: UserContext }>();
+        expectTypeOf(options.headers).toMatchTypeOf<Record<string, string> | undefined>();
         return "Dynamic instructions";
       };
       expectTypeOf(dynamicInstructions).toMatchTypeOf<InstructionsDynamicValue>();
@@ -276,6 +279,7 @@ describe("Agent Type System", () => {
       // Dynamic model
       const dynamicModel: ModelDynamicValue<ModelRouterModelId> = async (options) => {
         expectTypeOf(options).toMatchTypeOf<{ context?: UserContext }>();
+        expectTypeOf(options.headers).toMatchTypeOf<Record<string, string> | undefined>();
         return "openai/gpt-4o-mini";
       };
       expectTypeOf(dynamicModel).toMatchTypeOf<ModelDynamicValue<ModelRouterModelId>>();
@@ -310,6 +314,7 @@ describe("Agent Type System", () => {
       // Dynamic tools
       const dynamicTools: ToolsDynamicValue = async (options) => {
         expectTypeOf(options).toMatchTypeOf<{ context?: UserContext }>();
+        expectTypeOf(options.headers).toMatchTypeOf<Record<string, string> | undefined>();
         return [tool];
       };
       expectTypeOf(dynamicTools).toMatchTypeOf<ToolsDynamicValue>();
@@ -411,12 +416,41 @@ describe("Agent Type System", () => {
   describe("Options Type Tests", () => {
     it("should distinguish PublicGenerateOptions from InternalGenerateOptions", () => {
       const publicOptions: PublicGenerateOptions = {
-        conversationId: "123",
-        userId: "user-123",
-        contextLimit: 1000,
+        memory: {
+          conversationId: "123",
+          userId: "user-123",
+          options: {
+            contextLimit: 1000,
+            readOnly: true,
+            semanticMemory: {
+              enabled: true,
+              semanticLimit: 3,
+            },
+            conversationPersistence: {
+              mode: "step",
+            },
+          },
+        },
         maxSteps: 5,
         signal: new AbortSignal(),
         context: new Map(),
+        requestHeaders: {
+          authorization: "Bearer token",
+          "x-tenant-id": "tenant-1",
+        },
+      };
+
+      const legacyOptions: PublicGenerateOptions = {
+        conversationId: "legacy-conversation",
+        userId: "legacy-user",
+        contextLimit: 250,
+        semanticMemory: {
+          enabled: true,
+          semanticThreshold: 0.75,
+        },
+        conversationPersistence: {
+          mode: "finish",
+        },
       };
 
       const internalOptions: InternalGenerateOptions = {
@@ -431,6 +465,7 @@ describe("Agent Type System", () => {
       publicOptions.operationContext;
 
       expectTypeOf(publicOptions).toMatchTypeOf<PublicGenerateOptions>();
+      expectTypeOf(legacyOptions).toMatchTypeOf<PublicGenerateOptions>();
       expectTypeOf(internalOptions).toMatchTypeOf<InternalGenerateOptions>();
     });
 
@@ -453,9 +488,29 @@ describe("Agent Type System", () => {
         onError: async (error) => {
           expectTypeOf(error).toEqualTypeOf<unknown>();
         },
+        openai: {
+          reasoningEffort: "medium",
+          textVerbosity: "high",
+        },
+        anthropic: {
+          sendReasoning: true,
+          cacheControl: { type: "ephemeral" },
+        },
+        google: {
+          thinkingConfig: {
+            thinkingBudget: 1024,
+          },
+        },
+        xai: {
+          reasoningEffort: "medium",
+        },
       };
 
       expectTypeOf(providerOptions).toMatchTypeOf<ProviderOptions>();
+      expectTypeOf(providerOptions.openai).not.toBeAny();
+      expectTypeOf(providerOptions.anthropic).not.toBeAny();
+      expectTypeOf(providerOptions.google).not.toBeAny();
+      expectTypeOf(providerOptions.xai).not.toBeAny();
     });
 
     it("should validate SupervisorConfig", () => {
@@ -526,6 +581,10 @@ describe("Agent Type System", () => {
       expectTypeOf(context).toEqualTypeOf<UserContext>();
       expectTypeOf(context.get("key")).toEqualTypeOf<unknown>();
     });
+
+    it("should expose optional workspace on OperationContext", () => {
+      expectTypeOf<OperationContext["workspace"]>().toEqualTypeOf<Workspace | undefined>();
+    });
   });
 
   describe("Hook Type Tests", () => {
@@ -552,6 +611,17 @@ describe("Agent Type System", () => {
           expectTypeOf(context).toMatchTypeOf<OperationContext>();
           // tool/output/error types are intentionally flexible
           return { output: "override" };
+        },
+        onToolError: async ({
+          context,
+          tool: _tool,
+          args: _args,
+          error: _error,
+          originalError,
+        }) => {
+          expectTypeOf(context).toMatchTypeOf<OperationContext>();
+          expectTypeOf(originalError).toMatchTypeOf<Error>();
+          return { output: { error: true } };
         },
       };
 
@@ -644,10 +714,27 @@ describe("Agent Type System", () => {
   });
 
   describe("Response Type Tests", () => {
+    const usage = (inputTokens: number, outputTokens: number, totalTokens: number) => ({
+      inputTokens,
+      outputTokens,
+      totalTokens,
+      inputTokenDetails: {
+        noCacheTokens: inputTokens,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      },
+      outputTokenDetails: {
+        textTokens: outputTokens,
+        reasoningTokens: 0,
+      },
+    });
+
     it("should validate StandardizedTextResult", () => {
       const textResult: StandardizedTextResult = {
         text: "Generated text",
-        usage: { promptTokens: 50, completionTokens: 50, totalTokens: 100 },
+        usage: usage(50, 50, 100),
+        totalUsage: usage(150, 50, 200),
+        steps: [],
         providerResponse: {},
         finishReason: "stop",
         warnings: ["Warning 1"],
@@ -660,7 +747,9 @@ describe("Agent Type System", () => {
     it("should validate StreamTextFinishResult", () => {
       const streamTextResult: StreamTextFinishResult = {
         text: "Streamed text",
-        usage: { promptTokens: 75, completionTokens: 75, totalTokens: 150 },
+        usage: usage(75, 75, 150),
+        totalUsage: usage(175, 75, 250),
+        steps: [],
         finishReason: "length",
         providerResponse: {},
         warnings: [],
@@ -673,7 +762,9 @@ describe("Agent Type System", () => {
     it("should validate StandardizedObjectResult", () => {
       const objectResult: StandardizedObjectResult<{ name: string; age: number }> = {
         object: { name: "John", age: 30 },
-        usage: { promptTokens: 100, completionTokens: 100, totalTokens: 200 },
+        usage: usage(100, 100, 200),
+        totalUsage: usage(200, 100, 300),
+        steps: [],
         providerResponse: {},
         finishReason: "stop",
         warnings: undefined,
@@ -688,7 +779,9 @@ describe("Agent Type System", () => {
     it("should validate StreamObjectFinishResult", () => {
       const streamObjectResult: StreamObjectFinishResult<{ items: string[] }> = {
         object: { items: ["a", "b", "c"] },
-        usage: { promptTokens: 125, completionTokens: 125, totalTokens: 250 },
+        usage: usage(125, 125, 250),
+        totalUsage: usage(225, 125, 350),
+        steps: [],
         providerResponse: {},
         warnings: [],
         finishReason: "stop",

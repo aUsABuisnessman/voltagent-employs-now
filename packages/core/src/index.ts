@@ -28,7 +28,10 @@ export type {
   WorkflowHookContext,
   WorkflowHookStatus,
   WorkflowHooks,
+  WorkflowRestartAllResult,
+  WorkflowRestartCheckpoint,
   WorkflowStats,
+  WorkflowStartAsyncResult,
   WorkflowStateStore,
   WorkflowStateUpdater,
   WorkflowStepData,
@@ -51,6 +54,7 @@ export {
   type StreamObjectResultWithContext,
 } from "./agent/agent";
 export * from "./planagent";
+export * from "./workspace";
 export * from "./agent/hooks";
 export { createSubagent } from "./agent/subagent/types";
 export type {
@@ -60,6 +64,8 @@ export type {
   GenerateTextSubAgentConfig,
   StreamObjectSubAgentConfig,
   GenerateObjectSubAgentConfig,
+  InputGuardrailBlockedEventData,
+  InputGuardrailBlockedStreamPart,
   VoltAgentTextStreamPart,
   VoltAgentStreamTextResult,
 } from "./agent/subagent/types";
@@ -122,6 +128,13 @@ export {
   trace,
   context,
 } from "./observability";
+export type {
+  VoltOpsObservabilityApi,
+  VoltOpsObservabilityTrace,
+  VoltOpsTraceListOptions,
+  VoltOpsTraceListResponse,
+  VoltOpsTraceSortOrder,
+} from "./voltops";
 export { TRIGGER_CONTEXT_KEY } from "./observability/context-keys";
 export { SERVERLESS_ENV_CONTEXT_KEY } from "./context-keys";
 export { createTriggers } from "./triggers/dsl";
@@ -174,12 +187,18 @@ export type { EmbeddingRouterModelId } from "./registries/embedding-model-router
 export * from "./events/types";
 export type {
   AgentOptions,
+  AgentConversationPersistenceMode,
+  AgentConversationPersistenceOptions,
   AgentSummarizationOptions,
   AgentModelReference,
   AgentModelConfig,
   AgentModelValue,
   AgentFeedbackOptions,
+  AgentFeedbackHandle,
+  AgentFeedbackMarkProvidedInput,
   AgentFeedbackMetadata,
+  AgentMarkFeedbackProvidedInput,
+  WorkspaceToolkitOptions,
   AgentResponse,
   AgentFullState,
   ApiToolInfo,
@@ -206,6 +225,8 @@ export type {
   AgentEvalSamplingPolicy,
   AgentEvalOperationType,
   AgentEvalPayload,
+  AgentEvalToolCall,
+  AgentEvalToolResult,
   AgentEvalContext,
   GuardrailAction,
   GuardrailSeverity,
@@ -290,7 +311,7 @@ export { createAsyncIterableStream, type AsyncIterableStream } from "@voltagent/
 // Convenience re-exports from ai-sdk so apps need only @voltagent/core
 export { stepCountIs, hasToolCall } from "ai";
 export type { LanguageModel } from "ai";
-export type { StopWhen } from "./ai-types";
+export type { PrepareStep, StopWhen } from "./ai-types";
 
 export type {
   ManagedMemoryStatus,

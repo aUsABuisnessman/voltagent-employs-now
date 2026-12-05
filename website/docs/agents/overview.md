@@ -81,8 +81,17 @@ const response = await agent.streamText("Write a story");
 
 for await (const chunk of response.fullStream) {
   switch (chunk.type) {
+    case "reasoning-start":
+      console.log("\nReasoning started");
+      break;
+    case "reasoning-delta":
+      process.stdout.write(chunk.delta ?? chunk.text ?? "");
+      break;
+    case "reasoning-end":
+      console.log("\nReasoning completed");
+      break;
     case "text-delta":
-      process.stdout.write(chunk.textDelta);
+      process.stdout.write(chunk.delta ?? chunk.text ?? "");
       break;
     case "tool-call":
       console.log(`\nUsing tool: ${chunk.toolName}`);
@@ -112,13 +121,15 @@ const response = await agent.streamText("Explain async/await");
 })();
 
 // Access final values (resolve when stream completes)
-const [fullText, usage, finishReason] = await Promise.all([
+const [fullText, finalStepUsage, totalUsage, finishReason] = await Promise.all([
   response.text, // Promise<string>
-  response.usage, // Promise<UsageInfo>
+  response.usage, // Promise<LanguageModelUsage> for the final step
+  response.totalUsage, // Promise<LanguageModelUsage> across all steps
   response.finishReason, // Promise<string>
 ]);
 
-console.log(`\nTotal: ${fullText.length} chars, ${usage?.totalTokens} tokens`);
+console.log(`\nTotal: ${fullText.length} chars, ${totalUsage?.totalTokens} tokens`);
+console.log(`Final step tokens: ${finalStepUsage?.totalTokens}`);
 ```
 
 ### Feedback (optional)
@@ -142,6 +153,8 @@ const result = await agent.generateText("Summarize this trace", {
 console.log(result.feedback?.url);
 ```
 
+`result.feedback` may also include `provided`, `providedAt`, and `feedbackId` so UI clients can hide feedback controls once submitted.
+
 If the feedback key is already registered, you can pass only `key` and let the stored config populate the token.
 
 ```ts
@@ -149,6 +162,22 @@ const result = await agent.generateText("Quick rating?", {
   feedback: { key: "satisfaction" },
 });
 ```
+
+To persist "already submitted" state across memory reloads, you can use the result helper:
+
+```ts
+const feedbackId = "feedback-id-from-ingestion-response"; // returned by your feedback ingestion API response
+
+if (result.feedback && !result.feedback.isProvided()) {
+  await result.feedback.markFeedbackProvided({
+    feedbackId, // optional
+  });
+}
+```
+
+You can still call `agent.markFeedbackProvided(...)` directly if you prefer explicit control.
+
+These helpers require memory-backed conversations (`userId` and `conversationId`) and are typically called from your backend after feedback ingestion succeeds.
 
 For end-to-end examples (SDK, API, and useChat), see [Feedback](/observability-docs/feedback).
 
@@ -193,6 +222,39 @@ console.log(haiku.output);
 ### Summarization
 
 Summarization inserts a system summary and keeps the last N non-system messages before each model call. Configure it with the `summarization` option on the agent. See [Summarization](./summarization.md) for configuration and storage details.
+
+### Conversation Persistence
+
+VoltAgent persists conversation messages and step records while a run is executing. By default, it uses step-level checkpoints, which is safer for long multi-step tool chains.
+
+```ts
+const agent = new Agent({
+  name: "Assistant",
+  instructions: "Help users reliably.",
+  model: "openai/gpt-4o-mini",
+  conversationPersistence: {
+    mode: "step", // "step" (default) or "finish"
+    debounceMs: 200, // default
+    flushOnToolResult: true, // default
+  },
+});
+```
+
+You can also override this per call:
+
+```ts
+await agent.generateText("Run the workflow", {
+  memory: {
+    options: {
+      conversationPersistence: {
+        mode: "finish",
+      },
+    },
+  },
+});
+```
+
+`mode: "step"` schedules persistence during execution and flushes immediately on tool completion by default. `mode: "finish"` keeps the legacy behavior of persisting only at operation completion.
 
 ### Input Types
 
@@ -249,13 +311,13 @@ If you need clients to reconnect after refresh and continue the same response, e
 
 **Endpoint comparison:**
 
-| Endpoint         | Method | Response Type | Use Case                                                       |
-| ---------------- | ------ | ------------- | -------------------------------------------------------------- |
-| `/text`          | POST   | JSON          | Complete text response at once                                 |
-| `/stream`        | POST   | SSE           | Raw stream events (text-delta, tool-call, tool-result, finish) |
-| `/chat`          | POST   | SSE           | UI message stream for ai-sdk's useChat hook                    |
-| `/object`        | POST   | JSON          | Complete structured object at once                             |
-| `/stream-object` | POST   | SSE           | Streaming partial objects                                      |
+| Endpoint         | Method | Response Type | Use Case                                                |
+| ---------------- | ------ | ------------- | ------------------------------------------------------- |
+| `/text`          | POST   | JSON          | Complete text response at once                          |
+| `/stream`        | POST   | SSE           | Raw stream events (text/reasoning/tool/lifecycle parts) |
+| `/chat`          | POST   | SSE           | UI message stream for ai-sdk's useChat hook             |
+| `/object`        | POST   | JSON          | Complete structured object at once                      |
+| `/stream-object` | POST   | SSE           | Streaming partial objects                               |
 
 ### Structured Output via HTTP
 
@@ -301,8 +363,10 @@ export async function POST(req: Request) {
   const { messages, conversationId, userId } = await req.json();
 
   const result = await agent.streamText(messages, {
-    conversationId,
-    userId,
+    memory: {
+      conversationId,
+      userId,
+    },
   });
 
   return result.toUIMessageStreamResponse();
@@ -341,7 +405,7 @@ const agent = new Agent({
   id: "custom-id", // Unique ID (auto-generated if not provided)
   purpose: "Customer support agent", // Agent purpose for supervisor context
   tools: [weatherTool, searchTool], // Available tools
-  memory: memoryStorage, // Memory instance (or false to disable)
+  memory: memoryStorage, // Memory instance (omit -> built-in in-memory, false -> disable)
   context: new Map([
     // Default context for all operations
     ["environment", "production"],
@@ -376,7 +440,7 @@ Agents support additional capabilities through configuration options. Each featu
 
 ### Memory
 
-Memory stores conversation history so agents can reference past messages. By default, agents use in-memory storage (non-persistent). You can configure persistent storage adapters.
+Memory stores conversation history so agents can reference past messages. If `memory` is omitted, agents use built-in in-memory storage. Use `memory: false` for stateless behavior, or configure a persistent adapter for long-term storage.
 
 ```ts
 import { Memory } from "@voltagent/core";
@@ -536,7 +600,19 @@ const coordinator = new Agent({
   subAgents: [researchAgent, writerAgent],
   supervisorConfig: {
     fullStreamEventForwarding: {
-      types: ["tool-call", "tool-result", "text-delta", "reasoning", "source", "error", "finish"],
+      types: [
+        "tool-call",
+        "tool-result",
+        "text-start",
+        "text-delta",
+        "text-end",
+        "reasoning-start",
+        "reasoning-delta",
+        "reasoning-end",
+        "source",
+        "error",
+        "finish",
+      ],
     },
   },
 });

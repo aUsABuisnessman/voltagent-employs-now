@@ -2,6 +2,8 @@ import type { ServerProviderDeps } from "@voltagent/core";
 import type { Logger } from "@voltagent/internal";
 import {
   UPDATE_ROUTES,
+  createWorkflowControlRequestBody,
+  handleAttachWorkflowStream,
   handleCancelWorkflow,
   handleChatStream,
   handleCheckUpdates,
@@ -10,13 +12,19 @@ import {
   handleGenerateText,
   handleGetAgent,
   handleGetAgentHistory,
+  handleGetAgentWorkspaceInfo,
+  handleGetAgentWorkspaceSkill,
   handleGetAgents,
   handleGetLogs,
   handleGetWorkflow,
   handleGetWorkflowState,
   handleGetWorkflows,
   handleInstallUpdates,
+  handleListAgentWorkspaceFiles,
+  handleListAgentWorkspaceSkills,
   handleListWorkflowRuns,
+  handleReadAgentWorkspaceFile,
+  handleReplayWorkflow,
   handleResumeChatStream,
   handleResumeWorkflow,
   handleStreamObject,
@@ -28,12 +36,14 @@ import {
 } from "@voltagent/server-core";
 import type { OpenAPIHonoType } from "../zod-openapi-compat";
 import {
+  attachWorkflowStreamRoute,
   cancelWorkflowRoute,
   chatRoute,
   executeWorkflowRoute,
   getAgentsRoute,
   getWorkflowsRoute,
   objectRoute,
+  replayWorkflowRoute,
   resumeChatStreamRoute,
   resumeWorkflowRoute,
   streamObjectRoute,
@@ -41,6 +51,11 @@ import {
   streamWorkflowRoute,
   suspendWorkflowRoute,
   textRoute,
+  workspaceGetSkillRoute,
+  workspaceInfoRoute,
+  workspaceListFilesRoute,
+  workspaceListSkillsRoute,
+  workspaceReadFileRoute,
 } from "./agent.routes";
 import { getLogsRoute } from "./log.routes";
 import { registerTriggerRoutes } from "./trigger.routes";
@@ -89,7 +104,14 @@ export function registerAgentRoutes(
     const body = await c.req.json();
 
     const signal = c.req.raw.signal;
-    const response = await handleGenerateText(agentId, body, deps, logger, signal);
+    const response = await handleGenerateText(
+      agentId,
+      body,
+      deps,
+      logger,
+      signal,
+      c.req.raw.headers,
+    );
     if (!response.success) {
       const { httpStatus, ...details } = response;
       return c.json(details, httpStatus || 500);
@@ -105,7 +127,7 @@ export function registerAgentRoutes(
     }
     const body = await c.req.json();
     const signal = c.req.raw.signal;
-    const response = await handleStreamText(agentId, body, deps, logger, signal);
+    const response = await handleStreamText(agentId, body, deps, logger, signal, c.req.raw.headers);
 
     // Handler now always returns a Response object
     return response;
@@ -119,7 +141,7 @@ export function registerAgentRoutes(
     }
     const body = await c.req.json();
     const signal = c.req.raw.signal;
-    const response = await handleChatStream(agentId, body, deps, logger, signal);
+    const response = await handleChatStream(agentId, body, deps, logger, signal, c.req.raw.headers);
 
     // Handler now always returns a Response object
     return response;
@@ -145,7 +167,14 @@ export function registerAgentRoutes(
     }
     const body = await c.req.json();
     const signal = c.req.raw.signal;
-    const response = await handleGenerateObject(agentId, body, deps, logger, signal);
+    const response = await handleGenerateObject(
+      agentId,
+      body,
+      deps,
+      logger,
+      signal,
+      c.req.raw.headers,
+    );
     if (!response.success) {
       const { httpStatus, ...details } = response;
       return c.json(details, httpStatus || 500);
@@ -161,7 +190,14 @@ export function registerAgentRoutes(
     }
     const body = await c.req.json();
     const signal = c.req.raw.signal;
-    const response = await handleStreamObject(agentId, body, deps, logger, signal);
+    const response = await handleStreamObject(
+      agentId,
+      body,
+      deps,
+      logger,
+      signal,
+      c.req.raw.headers,
+    );
 
     // Handler now always returns a Response object
     return response;
@@ -180,6 +216,75 @@ export function registerAgentRoutes(
       return c.json(response, 500);
     }
     return c.json(response, 200);
+  });
+
+  // GET /agents/:id/workspace - Workspace info
+  app.openapi(workspaceInfoRoute, async (c) => {
+    const agentId = c.req.param("id");
+    if (!agentId) {
+      return c.json({ success: false, error: "Missing agent id parameter" }, 400);
+    }
+    const response = await handleGetAgentWorkspaceInfo(agentId, deps, logger);
+    const status = response.success ? 200 : response.httpStatus || 500;
+    return c.json(response, status);
+  });
+
+  // GET /agents/:id/workspace/ls - List workspace files
+  app.openapi(workspaceListFilesRoute, async (c) => {
+    const agentId = c.req.param("id");
+    if (!agentId) {
+      return c.json({ success: false, error: "Missing agent id parameter" }, 400);
+    }
+    const path = c.req.query("path") || undefined;
+    const response = await handleListAgentWorkspaceFiles(agentId, { path }, deps, logger);
+    const status = response.success ? 200 : response.httpStatus || 500;
+    return c.json(response, status);
+  });
+
+  // GET /agents/:id/workspace/read - Read workspace file
+  app.openapi(workspaceReadFileRoute, async (c) => {
+    const agentId = c.req.param("id");
+    if (!agentId) {
+      return c.json({ success: false, error: "Missing agent id parameter" }, 400);
+    }
+    const path = c.req.query("path") || undefined;
+    const offset = c.req.query("offset");
+    const limit = c.req.query("limit");
+    const response = await handleReadAgentWorkspaceFile(
+      agentId,
+      { path, offset, limit },
+      deps,
+      logger,
+    );
+    const status = response.success ? 200 : response.httpStatus || 500;
+    return c.json(response, status);
+  });
+
+  // GET /agents/:id/workspace/skills - List workspace skills
+  app.openapi(workspaceListSkillsRoute, async (c) => {
+    const agentId = c.req.param("id");
+    if (!agentId) {
+      return c.json({ success: false, error: "Missing agent id parameter" }, 400);
+    }
+    const refresh = c.req.query("refresh");
+    const response = await handleListAgentWorkspaceSkills(agentId, { refresh }, deps, logger);
+    const status = response.success ? 200 : response.httpStatus || 500;
+    return c.json(response, status);
+  });
+
+  // GET /agents/:id/workspace/skills/:skillId - Get workspace skill
+  app.openapi(workspaceGetSkillRoute, async (c) => {
+    const agentId = c.req.param("id");
+    const skillId = c.req.param("skillId");
+    if (!agentId) {
+      return c.json({ success: false, error: "Missing agent id parameter" }, 400);
+    }
+    if (!skillId) {
+      return c.json({ success: false, error: "Missing skillId parameter" }, 400);
+    }
+    const response = await handleGetAgentWorkspaceSkill(agentId, skillId, deps, logger);
+    const status = response.success ? 200 : response.httpStatus || 500;
+    return c.json(response, status);
   });
 
   // More agent routes can be added here...
@@ -265,13 +370,50 @@ export function registerWorkflowRoutes(
     });
   });
 
+  // Attach to existing workflow stream execution
+  app.openapi(attachWorkflowStreamRoute, async (c) => {
+    const workflowId = c.req.param("id");
+    const executionId = c.req.param("executionId");
+    if (!workflowId || !executionId) {
+      throw new Error("Missing workflow or execution id parameter");
+    }
+
+    const query = c.req.query();
+    const lastEventId = c.req.header("last-event-id");
+    const response = await handleAttachWorkflowStream(
+      workflowId,
+      executionId,
+      {
+        fromSequence: query.fromSequence,
+        lastEventId,
+      },
+      deps,
+      logger,
+    );
+
+    if (isErrorResponse(response)) {
+      const status: 404 | 409 | 500 =
+        response.httpStatus === 404 || response.httpStatus === 409 ? response.httpStatus : 500;
+      return c.json(response, status);
+    }
+
+    return c.body(response, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      },
+    });
+  });
+
   // Suspend workflow execution
   app.openapi(suspendWorkflowRoute, async (c) => {
     const executionId = c.req.param("executionId");
     if (!executionId) {
       throw new Error("Missing execution id parameter");
     }
-    const body = await c.req.json();
+    const body = createWorkflowControlRequestBody(await c.req.json(), c.req.param("id"));
     const response = await handleSuspendWorkflow(executionId, body, deps, logger);
     if (!response.success) {
       return c.json(response, 500);
@@ -285,7 +427,7 @@ export function registerWorkflowRoutes(
     if (!executionId) {
       throw new Error("Missing execution id parameter");
     }
-    const body = await c.req.json();
+    const body = createWorkflowControlRequestBody(await c.req.json(), c.req.param("id"));
     const response = await handleCancelWorkflow(executionId, body, deps, logger);
     if (!response.success) {
       const errorMessage = response.error || "";
@@ -310,6 +452,22 @@ export function registerWorkflowRoutes(
     const response = await handleResumeWorkflow(workflowId, executionId, body, deps, logger);
     if (!response.success) {
       return c.json(response, 500);
+    }
+    return c.json(response, 200);
+  });
+
+  // Replay workflow execution from a historical step
+  app.openapi(replayWorkflowRoute, async (c) => {
+    const workflowId = c.req.param("id");
+    const executionId = c.req.param("executionId");
+    if (!workflowId || !executionId) {
+      throw new Error("Missing workflow or execution id parameter");
+    }
+    const body = await c.req.json();
+    const response = await handleReplayWorkflow(workflowId, executionId, body, deps, logger);
+    if (!response.success) {
+      const status = response.httpStatus || 500;
+      return c.json(response, status);
     }
     return c.json(response, 200);
   });

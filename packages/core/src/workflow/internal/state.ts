@@ -167,7 +167,6 @@ class WorkflowStateManagerInternal<DATA, RESULT> implements WorkflowStateManager
 
   finish() {
     assertCanMutate(this.#state);
-    this.#input = this.#state.data as DATA;
     this.#internalUpdate({
       endAt: new Date(),
       status: "completed",
@@ -247,7 +246,7 @@ class WorkflowStateManagerInternal<DATA, RESULT> implements WorkflowStateManager
 
 type MutableWorkflowState<DATA, RESULT> = Pick<
   Partial<WorkflowState<DATA, RESULT>>,
-  "data" | "result" | "workflowState"
+  "data" | "result" | "workflowState" | "usage"
 >;
 
 function transformToMutableState<DATA, RESULT>(
@@ -265,6 +264,10 @@ function transformToMutableState<DATA, RESULT>(
 
   if (state.workflowState !== undefined) {
     nextState.workflowState = state.workflowState;
+  }
+
+  if (state.usage !== undefined) {
+    nextState.usage = state.usage;
   }
 
   return nextState;

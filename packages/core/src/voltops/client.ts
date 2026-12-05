@@ -61,8 +61,11 @@ import type {
   VoltOpsFeedbackCreateInput,
   VoltOpsFeedbackToken,
   VoltOpsFeedbackTokenCreateInput,
+  VoltOpsObservabilityApi,
   VoltOpsPromptManager,
   VoltOpsScorerSummary,
+  VoltOpsTraceListOptions,
+  VoltOpsTraceListResponse,
 } from "./types";
 
 /**
@@ -76,6 +79,7 @@ export class VoltOpsClient implements IVoltOpsClient {
   public readonly managedMemory: ManagedMemoryVoltOpsClient;
   public readonly actions: VoltOpsActionsClient;
   public readonly evals: VoltOpsEvalsApi;
+  public readonly observability: VoltOpsObservabilityApi;
   private readonly logger: Logger;
 
   private get fetchImpl(): typeof fetch {
@@ -113,6 +117,11 @@ export class VoltOpsClient implements IVoltOpsClient {
       },
       scorers: {
         create: this.createEvalScorer.bind(this),
+      },
+    };
+    this.observability = {
+      traces: {
+        list: this.listObservabilityTraces.bind(this),
       },
     };
 
@@ -379,6 +388,16 @@ export class VoltOpsClient implements IVoltOpsClient {
   ): Promise<VoltOpsScorerSummary> {
     const response = await this.request<unknown>("POST", "/evals/scorers", payload);
     return this.normalizeScorerSummary(response);
+  }
+
+  private async listObservabilityTraces(
+    options: VoltOpsTraceListOptions = {},
+  ): Promise<VoltOpsTraceListResponse> {
+    const query = this.buildQueryString(options as Record<string, unknown>);
+    return await this.request<VoltOpsTraceListResponse>(
+      "GET",
+      `/api/public/otel/v1/traces${query}`,
+    );
   }
 
   private async request<T>(method: string, endpoint: string, body?: unknown): Promise<T> {
@@ -931,6 +950,22 @@ export class VoltOpsClient implements IVoltOpsClient {
     databaseId: string,
     input: ManagedMemoryQueryWorkflowRunsInput,
   ): Promise<WorkflowStateEntry[]> {
+    const metadataQueryParams =
+      input.metadata && Object.keys(input.metadata).length > 0
+        ? Object.fromEntries(
+            Object.entries(input.metadata).map(([key, value]) => [
+              `metadata.${key}`,
+              value === null
+                ? "null"
+                : typeof value === "string"
+                  ? value
+                  : typeof value === "number" || typeof value === "boolean"
+                    ? String(value)
+                    : safeStringify(value),
+            ]),
+          )
+        : undefined;
+
     const query = this.buildQueryString({
       workflowId: input.workflowId,
       status: input.status,
@@ -938,6 +973,8 @@ export class VoltOpsClient implements IVoltOpsClient {
       to: input.to?.toISOString(),
       limit: input.limit,
       offset: input.offset,
+      userId: input.userId,
+      ...(metadataQueryParams ?? {}),
     });
 
     const payload = await this.request<{

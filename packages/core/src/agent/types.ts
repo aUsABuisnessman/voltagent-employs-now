@@ -1,3 +1,7 @@
+import type { AnthropicProviderOptions } from "@ai-sdk/anthropic";
+import type { GoogleGenerativeAIProviderOptions } from "@ai-sdk/google";
+import type { OpenAIResponsesProviderOptions } from "@ai-sdk/openai";
+import type { XaiProviderOptions, XaiResponsesProviderOptions } from "@ai-sdk/xai";
 import type { Span } from "@opentelemetry/api";
 import type { z } from "zod";
 import type {
@@ -7,9 +11,9 @@ import type {
   ProviderTextResponse,
   ProviderTextStreamResponse,
 } from "../agent/providers/base/types";
-import type { StopWhen } from "../ai-types";
+import type { PrepareStep, StopWhen } from "../ai-types";
 
-import type { LanguageModel, TextStreamPart, UIMessage } from "ai";
+import type { LanguageModel, LanguageModelUsage, StepResult, ToolSet, UIMessage } from "ai";
 import type { Memory } from "../memory";
 import type { BaseRetriever } from "../retriever/retriever";
 import type { ProviderTool, Tool, Toolkit, VercelTool } from "../tool";
@@ -41,6 +45,15 @@ import type {
   VoltOpsFeedbackCreateInput,
   VoltOpsFeedbackExpiresIn,
 } from "../voltops/types";
+import type {
+  Workspace,
+  WorkspaceConfig,
+  WorkspaceFilesystemToolkitOptions,
+  WorkspaceSandboxToolkitOptions,
+  WorkspaceSearchToolkitOptions,
+  WorkspaceSkillsPromptOptions,
+  WorkspaceSkillsToolkitOptions,
+} from "../workspace";
 import type { ContextInput } from "./agent";
 import type { AgentHooks } from "./hooks";
 import type { AgentTraceContext } from "./open-telemetry/trace-context";
@@ -80,6 +93,32 @@ export type AgentFeedbackMetadata = {
   tokenId?: string;
   expiresAt?: string;
   feedbackConfig?: VoltOpsFeedbackConfig | null;
+  provided?: boolean;
+  providedAt?: string;
+  feedbackId?: string;
+};
+
+export type AgentFeedbackMarkProvidedInput = {
+  userId?: string;
+  conversationId?: string;
+  messageId?: string;
+  providedAt?: Date | string;
+  feedbackId?: string;
+};
+
+export type AgentFeedbackHandle = AgentFeedbackMetadata & {
+  isProvided: () => boolean;
+  markFeedbackProvided: (
+    input?: AgentFeedbackMarkProvidedInput,
+  ) => Promise<AgentFeedbackMetadata | null>;
+};
+
+export type AgentMarkFeedbackProvidedInput = {
+  userId: string;
+  conversationId: string;
+  messageId: string;
+  providedAt?: Date | string;
+  feedbackId?: string;
 };
 
 /**
@@ -87,6 +126,13 @@ export type AgentFeedbackMetadata = {
  */
 export type ToolWithNodeId = (BaseTool | ProviderTool) & {
   node_id: string;
+};
+
+export type WorkspaceToolkitOptions = {
+  filesystem?: WorkspaceFilesystemToolkitOptions | false;
+  sandbox?: WorkspaceSandboxToolkitOptions | false;
+  search?: WorkspaceSearchToolkitOptions | false;
+  skills?: WorkspaceSkillsToolkitOptions | false;
 };
 
 export interface AgentScorerState {
@@ -228,7 +274,7 @@ export type ToolsDynamicValue =
 /**
  * Provider options type for LLM configurations
  */
-export type ProviderOptions = {
+type LegacyProviderCallOptions = {
   // Controls randomness (0-1)
   temperature?: number;
   // Maximum tokens to generate
@@ -254,7 +300,16 @@ export type ProviderOptions = {
 
   // Callback when an error occurs during generation
   onError?: (error: unknown) => Promise<void>;
+};
 
+export type ProviderOptions = LegacyProviderCallOptions & {
+  // Common provider-specific option buckets with IntelliSense
+  anthropic?: AnthropicProviderOptions & Record<string, unknown>;
+  google?: GoogleGenerativeAIProviderOptions & Record<string, unknown>;
+  openai?: OpenAIResponsesProviderOptions & Record<string, unknown>;
+  xai?: (XaiProviderOptions | XaiResponsesProviderOptions) & Record<string, unknown>;
+
+  // Allow other providers / future options without breaking changes
   [key: string]: unknown;
 };
 
@@ -262,10 +317,9 @@ export type ProviderOptions = {
  * Configuration for supervisor agents that have subagents
  */
 /**
- * StreamEventType derived from AI SDK's TextStreamPart
- * Includes all event types from AI SDK
+ * StreamEventType derived from VoltAgent's extended AI SDK stream parts.
  */
-export type StreamEventType = TextStreamPart<any>["type"];
+export type StreamEventType = VoltAgentTextStreamPart<any>["type"];
 
 /**
  * Configuration for forwarding events from subagents to the parent agent's stream
@@ -273,14 +327,15 @@ export type StreamEventType = TextStreamPart<any>["type"];
 export type FullStreamEventForwardingConfig = {
   /**
    * Array of event types to forward from subagents
-   * Uses AI SDK's TextStreamPart types:
+   * Uses VoltAgent's extended AI SDK stream part types:
    * - Text: 'text-start', 'text-end', 'text-delta'
    * - Reasoning: 'reasoning-start', 'reasoning-end', 'reasoning-delta'
    * - Tool: 'tool-input-start', 'tool-input-end', 'tool-input-delta',
    *         'tool-call', 'tool-result', 'tool-error'
+   * - Guardrails: 'input-guardrail-blocked'
    * - Other: 'source', 'file', 'start-step', 'finish-step',
    *          'start', 'finish', 'abort', 'error', 'raw'
-   * @default ['tool-call', 'tool-result']
+   * @default ['tool-call', 'tool-result', 'input-guardrail-blocked']
    * @example ['tool-call', 'tool-result', 'text-delta']
    */
   types?: StreamEventType[];
@@ -308,7 +363,7 @@ export type SupervisorConfig = {
   /**
    * Configuration for forwarding events from subagents to the parent agent's full stream
    * Controls which event types are forwarded
-   * @default { types: ['tool-call', 'tool-result'] }
+   * @default { types: ['tool-call', 'tool-result', 'input-guardrail-blocked'] }
    */
   fullStreamEventForwarding?: FullStreamEventForwardingConfig;
 
@@ -337,6 +392,10 @@ export type SupervisorConfig = {
 export type GuardrailSeverity = "info" | "warning" | "critical";
 
 export type GuardrailAction = "allow" | "modify" | "block";
+
+export type InputGuardrailExecution = "blocking" | "parallel";
+
+export type InputGuardrailStreamPolicy = "holdUntilPass";
 
 export interface GuardrailBaseResult {
   pass: boolean;
@@ -432,6 +491,23 @@ export interface InputGuardrailResult extends GuardrailBaseResult {
   modifiedInput?: string | UIMessage[] | BaseMessage[];
 }
 
+export interface InputGuardrailDefinition
+  extends GuardrailDefinition<InputGuardrailArgs, InputGuardrailResult> {
+  /**
+   * Controls when the input guardrail runs.
+   *
+   * - `blocking` runs before the agent starts, preserving support for modified input.
+   * - `parallel` starts with the agent stream and may only allow or block.
+   */
+  execution?: InputGuardrailExecution;
+  /**
+   * Streaming policy for parallel input guardrails.
+   *
+   * `holdUntilPass` buffers model stream chunks until all parallel input guardrails pass.
+   */
+  streamPolicy?: InputGuardrailStreamPolicy;
+}
+
 export interface OutputGuardrailArgs<TOutput = unknown> extends GuardrailContext {
   /**
    * The latest value after any previous guardrail modifications.
@@ -467,7 +543,9 @@ export interface OutputGuardrailResult<TOutput = unknown> extends GuardrailBaseR
   modifiedOutput?: TOutput;
 }
 
-export type InputGuardrail = GuardrailConfig<InputGuardrailArgs, InputGuardrailResult>;
+export type InputGuardrail =
+  | GuardrailFunction<InputGuardrailArgs, InputGuardrailResult>
+  | InputGuardrailDefinition;
 
 export type OutputGuardrailFunction<TOutput = unknown> = GuardrailFunction<
   OutputGuardrailArgs<TOutput>,
@@ -559,6 +637,42 @@ export type AgentSummarizationOptions = {
   model?: AgentModelValue;
 };
 
+export type AgentConversationPersistenceMode = "finish" | "step";
+
+export type AgentConversationPersistenceOptions = {
+  /**
+   * `finish` persists only at operation completion.
+   * `step` checkpoints after each step (debounced) and flushes on tool completion by default.
+   * @default "step"
+   */
+  mode?: AgentConversationPersistenceMode;
+  /**
+   * Debounce duration (ms) for step-level persistence scheduling.
+   * @default 200
+   */
+  debounceMs?: number;
+  /**
+   * When true in `step` mode, tool-result/tool-error steps trigger an immediate flush.
+   * @default true
+   */
+  flushOnToolResult?: boolean;
+};
+
+export type AgentMessageMetadataPersistenceOptions = {
+  /**
+   * Persist resolved usage info under `message.metadata.usage`.
+   */
+  usage?: boolean;
+  /**
+   * Persist the final finish reason under `message.metadata.finishReason`.
+   */
+  finishReason?: boolean;
+};
+
+export type AgentMessageMetadataPersistenceConfig =
+  | boolean
+  | AgentMessageMetadataPersistenceOptions;
+
 /**
  * Agent configuration options
  */
@@ -576,8 +690,22 @@ export type AgentOptions = {
   tools?: (Tool<any, any> | Toolkit | VercelTool)[] | DynamicValue<(Tool<any, any> | Toolkit)[]>;
   toolkits?: Toolkit[];
   toolRouting?: ToolRoutingConfig | false;
+  workspace?: Workspace | WorkspaceConfig | false;
+  workspaceToolkits?: WorkspaceToolkitOptions | false;
+  /**
+   * Controls automatic workspace skills prompt injection.
+   *
+   * - `undefined` (default): auto-inject when workspace skills are configured and no custom
+   *   `hooks.onPrepareMessages` is provided.
+   * - `true`: force auto-injection with default prompt options.
+   * - `false`: disable auto-injection.
+   * - object: force auto-injection with custom prompt options.
+   */
+  workspaceSkillsPrompt?: WorkspaceSkillsPromptOptions | boolean;
   memory?: Memory | false;
   summarization?: AgentSummarizationOptions | false;
+  conversationPersistence?: AgentConversationPersistenceOptions;
+  messageMetadataPersistence?: AgentMessageMetadataPersistenceConfig;
 
   // Retriever/RAG
   retriever?: BaseRetriever;
@@ -618,6 +746,17 @@ export type AgentOptions = {
    * Per-call `stopWhen` in method options overrides this.
    */
   stopWhen?: StopWhen;
+  /**
+   * Default step preparation callback (ai-sdk `prepareStep`).
+   * Called before each step to control tool availability, tool choice, etc.
+   * Per-call `prepareStep` in method options overrides this.
+   *
+   * @example
+   * ```ts
+   * prepareStep: ({ steps }) => (steps.length > 0 ? { toolChoice: 'none' } : {}),
+   * ```
+   */
+  prepareStep?: PrepareStep;
   markdown?: boolean;
   /**
    * When true, use the active VoltAgent span as the parent if parentSpan is not provided.
@@ -648,6 +787,30 @@ export type AgentEvalOperationType =
   | "streamObject"
   | "workflow";
 
+export interface AgentEvalToolCall extends Record<string, unknown> {
+  toolCallId?: string;
+  toolName?: string;
+  arguments?: Record<string, unknown> | null;
+  content?: string;
+  stepIndex?: number;
+  usage?: UsageInfo | null;
+  subAgentId?: string;
+  subAgentName?: string;
+}
+
+export interface AgentEvalToolResult extends Record<string, unknown> {
+  toolCallId?: string;
+  toolName?: string;
+  result?: unknown;
+  content?: string;
+  stepIndex?: number;
+  usage?: UsageInfo | null;
+  subAgentId?: string;
+  subAgentName?: string;
+  isError?: boolean;
+  error?: unknown;
+}
+
 export interface AgentEvalPayload {
   operationId: string;
   operationType: AgentEvalOperationType;
@@ -655,6 +818,22 @@ export interface AgentEvalPayload {
   output?: string | null;
   rawInput?: string | UIMessage[] | BaseMessage[];
   rawOutput?: unknown;
+  /**
+   * Full message/step chain available to scorers.
+   * Includes normalized input messages (when available) plus execution steps
+   * such as `text`, `tool_call`, and `tool_result`.
+   */
+  messages?: StepWithContent[];
+  /**
+   * Tool-call events captured during execution.
+   * If provider-native tool call payloads are available they are preserved.
+   */
+  toolCalls?: AgentEvalToolCall[];
+  /**
+   * Tool-result events captured during execution.
+   * If provider-native tool result payloads are available they are preserved.
+   */
+  toolResults?: AgentEvalToolResult[];
   userId?: string;
   conversationId?: string;
   traceId: string;
@@ -814,18 +993,86 @@ export type ProviderType<T> = T extends { llm: LLMProvider<infer P> } ? P : neve
  * Common generate options - internal version that includes historyEntryId
  * Not exposed directly to users
  */
+export interface CommonSemanticMemoryOptions {
+  enabled?: boolean;
+  semanticLimit?: number;
+  semanticThreshold?: number;
+  mergeStrategy?: "prepend" | "append" | "interleave";
+}
+
+export interface CommonRuntimeMemoryBehaviorOptions {
+  contextLimit?: number;
+  semanticMemory?: CommonSemanticMemoryOptions;
+  conversationPersistence?: AgentConversationPersistenceOptions;
+  messageMetadataPersistence?: AgentMessageMetadataPersistenceConfig;
+  /**
+   * When true, memory is read-only for the current call.
+   * Existing memory context can be loaded, but no writes are persisted.
+   */
+  readOnly?: boolean;
+}
+
+export interface CommonRuntimeMemoryEnvelope {
+  conversationId?: string;
+  userId?: string;
+  options?: CommonRuntimeMemoryBehaviorOptions;
+}
+
+export type SemanticMemoryOptions = CommonSemanticMemoryOptions;
+export type RuntimeMemoryBehaviorOptions = CommonRuntimeMemoryBehaviorOptions;
+export type RuntimeMemoryEnvelope = CommonRuntimeMemoryEnvelope;
+
+export interface CommonResolvedRuntimeMemoryOptions {
+  userId?: string;
+  conversationId?: string;
+  contextLimit?: number;
+  semanticMemory?: CommonSemanticMemoryOptions;
+  conversationPersistence?: AgentConversationPersistenceOptions;
+  messageMetadataPersistence?: AgentMessageMetadataPersistenceOptions;
+  readOnly?: boolean;
+}
+
 export interface CommonGenerateOptions {
   // Common LLM provider properties
   provider?: ProviderOptions;
 
+  // Preferred runtime memory envelope for per-call memory identity and behavior overrides.
+  memory?: CommonRuntimeMemoryEnvelope;
+
+  /**
+   * @deprecated Use `memory.conversationId` instead.
+   */
   // Conversation ID to maintain context
   conversationId?: string;
 
+  /**
+   * @deprecated Use `memory.userId` instead.
+   */
   // User ID for authentication
   userId?: string;
 
+  /**
+   * @deprecated Use `memory.options.contextLimit` instead.
+   */
   // Context limit for conversation
   contextLimit?: number;
+
+  /**
+   * @deprecated Use `memory.options.semanticMemory` instead.
+   */
+  // Semantic memory runtime overrides
+  semanticMemory?: CommonSemanticMemoryOptions;
+
+  /**
+   * @deprecated Use `memory.options.messageMetadataPersistence` instead.
+   */
+  messageMetadataPersistence?: AgentMessageMetadataPersistenceConfig;
+
+  /**
+   * @deprecated Use `memory.options.conversationPersistence` instead.
+   */
+  // Conversation persistence runtime overrides
+  conversationPersistence?: AgentConversationPersistenceOptions;
 
   // Specific tools to use for this generation (overrides agent's tools)
   tools?: BaseTool[];
@@ -853,6 +1100,9 @@ export interface CommonGenerateOptions {
 
   // Optional user-defined context to be passed from a parent operation
   context?: UserContext;
+
+  // HTTP request headers associated with this generation call, when available.
+  requestHeaders?: Record<string, string>;
 
   // Optional hooks to be included only during the operation call and not persisted in the agent
   hooks?: AgentHooks;
@@ -1073,8 +1323,17 @@ export type OperationContext = {
   /** Optional conversation identifier associated with this operation */
   conversationId?: string;
 
+  /** Resolved runtime memory options (memory envelope preferred, legacy as fallback) */
+  resolvedMemory?: CommonResolvedRuntimeMemoryOptions;
+
+  /** Workspace configured on the executing agent (if any). */
+  workspace?: Workspace;
+
   /** User-managed context map for this operation */
   readonly context: Map<string | symbol, unknown>;
+
+  /** HTTP request headers associated with this operation, when available */
+  readonly requestHeaders?: Record<string, string>;
 
   /** System-managed context map for internal operation tracking */
   readonly systemContext: Map<string | symbol, unknown>;
@@ -1148,8 +1407,14 @@ export interface StreamTextFinishResult {
   /** The final, consolidated text output from the stream. */
   text: string;
 
-  /** Token usage information (if available). */
-  usage?: UsageInfo;
+  /** Token usage for the final model step (if available). */
+  usage?: LanguageModelUsage;
+
+  /** Aggregate token usage across all model steps (if available). */
+  totalUsage?: LanguageModelUsage;
+
+  /** AI SDK step results for the generation (if available). */
+  steps?: ReadonlyArray<StepResult<ToolSet>>;
 
   /** Feedback metadata for the trace, if enabled. */
   feedback?: AgentFeedbackMetadata | null;
@@ -1181,8 +1446,14 @@ export interface StreamObjectFinishResult<TObject> {
   /** The final, fully formed object from the stream. */
   object: TObject;
 
-  /** Token usage information (if available). */
-  usage?: UsageInfo;
+  /** Token usage for the final model step (if available). */
+  usage?: LanguageModelUsage;
+
+  /** Aggregate token usage across all model steps (if available). */
+  totalUsage?: LanguageModelUsage;
+
+  /** AI SDK step results for the generation (if available). */
+  steps?: ReadonlyArray<StepResult<ToolSet>>;
 
   /** The original completion response object from the provider (if available). */
   providerResponse?: unknown;
@@ -1211,8 +1482,12 @@ export type StreamObjectOnFinishCallback<TObject> = (
 export interface StandardizedTextResult {
   /** The generated text. */
   text: string;
-  /** Token usage information (if available). */
-  usage?: UsageInfo;
+  /** Token usage for the final model step (if available). */
+  usage?: LanguageModelUsage;
+  /** Aggregate token usage across all model steps (if available). */
+  totalUsage?: LanguageModelUsage;
+  /** AI SDK step results for the generation (if available). */
+  steps?: ReadonlyArray<StepResult<ToolSet>>;
   /** Feedback metadata for the trace, if enabled. */
   feedback?: AgentFeedbackMetadata | null;
   /** Original provider response (if needed). */
@@ -1232,8 +1507,12 @@ export interface StandardizedTextResult {
 export interface StandardizedObjectResult<TObject> {
   /** The generated object. */
   object: TObject;
-  /** Token usage information (if available). */
-  usage?: UsageInfo;
+  /** Token usage for the final model step (if available). */
+  usage?: LanguageModelUsage;
+  /** Aggregate token usage across all model steps (if available). */
+  totalUsage?: LanguageModelUsage;
+  /** AI SDK step results for the generation (if available). */
+  steps?: ReadonlyArray<StepResult<ToolSet>>;
   /** Original provider response (if needed). */
   providerResponse?: unknown;
   /** Finish reason (if available from provider). */

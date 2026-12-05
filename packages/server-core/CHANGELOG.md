@@ -1,5 +1,468 @@
 # @voltagent/server-core
 
+## 2.1.20
+
+### Patch Changes
+
+- [`d1dd2d9`](https://github.com/VoltAgent/voltagent/commit/d1dd2d9c4566beee0429d70e3fbb032c0351ceb6) Thanks [@omeraplak](https://github.com/omeraplak)! - Upgrade the official Model Context Protocol SDK to 1.30.0 and add stateless Streamable HTTP handling with `startHTTP`, `serverless`, and request-scoped streaming options.
+
+- Updated dependencies [[`d1dd2d9`](https://github.com/VoltAgent/voltagent/commit/d1dd2d9c4566beee0429d70e3fbb032c0351ceb6)]:
+  - @voltagent/core@2.9.2
+
+## 2.1.19
+
+### Patch Changes
+
+- [#1331](https://github.com/VoltAgent/voltagent/pull/1331) [`887213b`](https://github.com/VoltAgent/voltagent/commit/887213b7913f1900b35c17a1b5005d1cb8e8a2e6) Thanks [@nuthalapativarun](https://github.com/nuthalapativarun)! - Add README documentation
+
+- Updated dependencies [[`6b26a8f`](https://github.com/VoltAgent/voltagent/commit/6b26a8fbfc6d648b129b3043fc7e76fe68bd064a), [`9dc0314`](https://github.com/VoltAgent/voltagent/commit/9dc0314cbc71fb035cf8d71e41d243680ae43c38)]:
+  - @voltagent/core@2.8.1
+
+## 2.1.18
+
+### Patch Changes
+
+- [#1318](https://github.com/VoltAgent/voltagent/pull/1318) [`91abbb4`](https://github.com/VoltAgent/voltagent/commit/91abbb450312d92dc3dd690c0579b5f0325370d9) Thanks [@ruanchaves](https://github.com/ruanchaves)! - Validate workflow ownership before suspend and cancel control routes act on an execution.
+
+  Fixes #1316.
+
+- Updated dependencies [[`a1b4427`](https://github.com/VoltAgent/voltagent/commit/a1b44273b06deba50379a6f8f8a06347439a525f)]:
+  - @voltagent/core@2.7.6
+
+## 2.1.17
+
+### Patch Changes
+
+- [#1301](https://github.com/VoltAgent/voltagent/pull/1301) [`738e7b0`](https://github.com/VoltAgent/voltagent/commit/738e7b057aafd22d5521b1f442de498ee3da1c34) Thanks [@ruanchaves](https://github.com/ruanchaves)! - fix(server-core): return workflow execute result status
+
+  Fixes #1300
+
+## 2.1.16
+
+### Patch Changes
+
+- [#1247](https://github.com/VoltAgent/voltagent/pull/1247) [`832f094`](https://github.com/VoltAgent/voltagent/commit/832f094931efbb323accab9de1dfa70634c4ec7a) Thanks [@omeraplak](https://github.com/omeraplak)! - fix(server-core): report requested port conflicts instead of silently switching ports
+
+  When a server provider is configured with an explicit port and that port is already in use, VoltAgent now stops with guidance for configuring a different port instead of automatically binding to another available port. Calls without an explicit port keep the previous automatic fallback behavior.
+
+- Updated dependencies [[`b4cb089`](https://github.com/VoltAgent/voltagent/commit/b4cb089e2405316c3a999ae845e33b1d99d0398c), [`69b78fd`](https://github.com/VoltAgent/voltagent/commit/69b78fd881b39a3f0251a19ea4331d6abdee6309), [`99c201b`](https://github.com/VoltAgent/voltagent/commit/99c201b18ee1bb32012dd0d1ca85803fa31b920c)]:
+  - @voltagent/core@2.7.3
+
+## 2.1.15
+
+### Patch Changes
+
+- [#1229](https://github.com/VoltAgent/voltagent/pull/1229) [`39715f2`](https://github.com/VoltAgent/voltagent/commit/39715f218679c2656c5d25c8038a081224b95d56) Thanks [@omeraplak](https://github.com/omeraplak)! - fix(server-core): publish schema factory required by server-hono
+
+  Publishes the `createServerCoreSchemas` export used by `@voltagent/server-hono` to build Swagger
+  schemas with the active Zod instance. This keeps `server-hono` releases from resolving against a
+  `server-core` package that does not provide the required runtime export.
+
+- Updated dependencies [[`ba8d7e0`](https://github.com/VoltAgent/voltagent/commit/ba8d7e07e0388d2539f77feb8e96fc6ab14064ce)]:
+  - @voltagent/core@2.7.2
+
+## 2.1.14
+
+### Patch Changes
+
+- [#1218](https://github.com/VoltAgent/voltagent/pull/1218) [`4860832`](https://github.com/VoltAgent/voltagent/commit/48608321ec9a67a6bb0cc93ec93681eab51de9d0) Thanks [@omeraplak](https://github.com/omeraplak)! - feat(agent): expose request headers to dynamic agent configuration
+
+  Dynamic `instructions`, `model`, and `tools` functions now receive a `headers` map in
+  `DynamicValueOptions` when an agent is called through the built-in HTTP endpoints. This makes it
+  possible to configure tenant-aware models and request-scoped tools from headers such as
+  `authorization`, `x-tenant-id`, or `x-user-id` without manually copying them into
+  `options.context`.
+
+  Header names are normalized to lowercase:
+
+  ```ts
+  const agent = new Agent({
+    name: "Tenant Agent",
+    instructions: "You are a tenant-aware assistant.",
+    model: ({ headers }) => {
+      return headers?.["x-tenant-id"] === "enterprise" ? "openai/gpt-4o" : "openai/gpt-4o-mini";
+    },
+    tools: ({ headers }) => {
+      return headers?.authorization ? [createTenantTool(headers.authorization)] : [];
+    },
+  });
+  ```
+
+  For direct in-process calls, pass `requestHeaders`:
+
+  ```ts
+  await agent.generateText("Hello", {
+    requestHeaders: {
+      authorization: "Bearer token",
+      "x-tenant-id": "tenant-1",
+    },
+  });
+  ```
+
+  Fixes #1201
+
+- Updated dependencies [[`4860832`](https://github.com/VoltAgent/voltagent/commit/48608321ec9a67a6bb0cc93ec93681eab51de9d0), [`71c9f84`](https://github.com/VoltAgent/voltagent/commit/71c9f84a9f58b591c453900c7c0a4eda53a08196)]:
+  - @voltagent/core@2.7.1
+
+## 2.1.13
+
+### Patch Changes
+
+- [#1199](https://github.com/VoltAgent/voltagent/pull/1199) [`b6813e9`](https://github.com/VoltAgent/voltagent/commit/b6813e91aad3e3897a50111039e4adf90cae68a0) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: point A2A agent cards at the JSON-RPC endpoint
+
+  A2A agent cards now advertise `/a2a/{serverId}` instead of the internal
+  `/.well-known/{serverId}/agent-card.json` discovery document. When the card is
+  served through the Hono or Elysia integrations, VoltAgent also resolves that
+  endpoint to an absolute URL based on the incoming request.
+
+## 2.1.12
+
+### Patch Changes
+
+- [#1189](https://github.com/VoltAgent/voltagent/pull/1189) [`19fa54b`](https://github.com/VoltAgent/voltagent/commit/19fa54b27ce3ba3286603fd80efe7969f928098c) Thanks [@pandego](https://github.com/pandego)! - Fix the development console-access bypass for Request-based WebSocket paths using `?dev=true`.
+
+- Updated dependencies [[`0dc2935`](https://github.com/VoltAgent/voltagent/commit/0dc2935772b62ec63f2a03b7bbe03c8619a37f89)]:
+  - @voltagent/core@2.7.0
+
+## 2.1.11
+
+### Patch Changes
+
+- [#1183](https://github.com/VoltAgent/voltagent/pull/1183) [`b48f107`](https://github.com/VoltAgent/voltagent/commit/b48f1077e847bc1dc4d0d42966dee8e6a01ed444) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: persist selected assistant message metadata to memory
+
+  You can enable persisted assistant message metadata at the agent level or per request.
+
+  ```ts
+  const result = await agent.streamText("Hello", {
+    memory: {
+      userId: "user-1",
+      conversationId: "conv-1",
+      options: {
+        messageMetadataPersistence: {
+          usage: true,
+          finishReason: true,
+        },
+      },
+    },
+  });
+  ```
+
+  With this enabled, fetching messages from memory returns assistant `UIMessage.metadata`
+  with fields like `usage` and `finishReason`, not just stream-time metadata.
+
+  REST API requests can enable the same behavior with `options.memory.options`:
+
+  ```bash
+  curl -X POST http://localhost:3141/agents/assistant/text \
+    -H "Content-Type: application/json" \
+    -d '{
+      "input": "Hello",
+      "options": {
+        "memory": {
+          "userId": "user-1",
+          "conversationId": "conv-1",
+          "options": {
+            "messageMetadataPersistence": {
+              "usage": true,
+              "finishReason": true
+            }
+          }
+        }
+      }
+    }'
+  ```
+
+- Updated dependencies [[`b48f107`](https://github.com/VoltAgent/voltagent/commit/b48f1077e847bc1dc4d0d42966dee8e6a01ed444), [`195155b`](https://github.com/VoltAgent/voltagent/commit/195155b734d2c2956b957ba6382f71b6e942e7a9)]:
+  - @voltagent/core@2.6.14
+
+## 2.1.10
+
+### Patch Changes
+
+- [#1141](https://github.com/VoltAgent/voltagent/pull/1141) [`faa5023`](https://github.com/VoltAgent/voltagent/commit/faa5023ae6983fe5cb165e0fed4ec89882422d7f) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: add per-call memory read-only mode via `memory.options.readOnly`.
+
+  When `readOnly` is enabled, the agent still reads conversation context and working memory, but skips memory writes for the current call.
+
+  What changes in read-only mode:
+  - Conversation message persistence is disabled.
+  - Step persistence/checkpoint writes are disabled.
+  - Background input persistence for context hydration is disabled.
+  - Working memory write tools are disabled (`update_working_memory`, `clear_working_memory`).
+  - Read-only tool remains available (`get_working_memory`).
+
+  `@voltagent/server-core` now accepts `memory.options.readOnly` in request schema/options parsing.
+
+  ### Before
+
+  ```ts
+  await agent.generateText("Summarize this", {
+    memory: {
+      userId: "user-123",
+      conversationId: "conv-456",
+    },
+  });
+  // reads + writes memory
+  ```
+
+  ### After
+
+  ```ts
+  await agent.generateText("Summarize this", {
+    memory: {
+      userId: "user-123",
+      conversationId: "conv-456",
+      options: {
+        readOnly: true,
+      },
+    },
+  });
+  // reads memory only, no writes
+  ```
+
+- Updated dependencies [[`faa5023`](https://github.com/VoltAgent/voltagent/commit/faa5023ae6983fe5cb165e0fed4ec89882422d7f), [`0f7ee7c`](https://github.com/VoltAgent/voltagent/commit/0f7ee7cbebec0fac039928af8b0a3a58cfbba82a)]:
+  - @voltagent/core@2.6.7
+
+## 2.1.9
+
+### Patch Changes
+
+- [`99680b1`](https://github.com/VoltAgent/voltagent/commit/99680b1a9e22e9e94019ef014734da898c493e6c) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: add runtime memory envelope (`options.memory`) and deprecate legacy top-level memory fields
+
+  ### What's New
+  - Added a preferred per-call memory envelope:
+    - `options.memory.conversationId` for conversation-scoped memory
+    - `options.memory.userId` for user-scoped memory
+    - `options.memory.options` for memory behavior overrides (`contextLimit`, `semanticMemory`, `conversationPersistence`)
+  - Kept legacy top-level fields for backward compatibility:
+    - `options.conversationId`, `options.userId`, `options.contextLimit`, `options.semanticMemory`, `options.conversationPersistence`
+  - Legacy fields are now marked deprecated in type/docs, and envelope values are preferred when both are provided.
+
+  ### Usage Examples
+
+  Legacy (still supported, deprecated):
+
+  ```ts
+  await agent.generateText("Hello", {
+    userId: "user-123",
+    conversationId: "conv-123",
+    contextLimit: 20,
+    semanticMemory: {
+      enabled: true,
+      semanticLimit: 5,
+    },
+    conversationPersistence: {
+      mode: "step",
+      debounceMs: 150,
+    },
+  });
+  ```
+
+  Preferred (new `memory` envelope):
+
+  ```ts
+  await agent.generateText("Hello", {
+    memory: {
+      userId: "user-123",
+      conversationId: "conv-123",
+      options: {
+        contextLimit: 20,
+        semanticMemory: {
+          enabled: true,
+          semanticLimit: 5,
+        },
+        conversationPersistence: {
+          mode: "step",
+          debounceMs: 150,
+        },
+      },
+    },
+  });
+  ```
+
+  ### Server and Resumable Stream Alignment
+  - `@voltagent/server-core` now accepts/documents the `options.memory` envelope in request schemas.
+  - Resumable stream identity resolution now reads `conversationId`/`userId` from `options.memory` first and falls back to legacy fields.
+  - Added tests for:
+    - parsing `options.memory` in server schemas
+    - resolving resumable stream keys from `options.memory`
+
+- Updated dependencies [[`99680b1`](https://github.com/VoltAgent/voltagent/commit/99680b1a9e22e9e94019ef014734da898c493e6c)]:
+  - @voltagent/core@2.6.6
+
+## 2.1.8
+
+### Patch Changes
+
+- [#1089](https://github.com/VoltAgent/voltagent/pull/1089) [`c007b3e`](https://github.com/VoltAgent/voltagent/commit/c007b3e8364113e6ad7261ea40dc6c77590d46f6) Thanks [@chrisisagile](https://github.com/chrisisagile)! - Fix workflow execution request schema to use explicit record key types for Zod v4 compatibility.
+
+- Updated dependencies [[`e15bb6e`](https://github.com/VoltAgent/voltagent/commit/e15bb6e6584e179b1a69925b597557402d957325), [`160e60b`](https://github.com/VoltAgent/voltagent/commit/160e60b29603146211b51a7962ad770202feacb5), [`b610ec6`](https://github.com/VoltAgent/voltagent/commit/b610ec6ae335980e73f8a144e3e8a509e9da8265)]:
+  - @voltagent/core@2.5.0
+
+## 2.1.7
+
+### Patch Changes
+
+- [#1085](https://github.com/VoltAgent/voltagent/pull/1085) [`f275daf`](https://github.com/VoltAgent/voltagent/commit/f275dafffa16e80deba391ce015fba6f6d6cd876) Thanks [@omeraplak](https://github.com/omeraplak)! - Fix workflow execution filtering by persisted metadata across adapters.
+  - Persist `options.metadata` on workflow execution state so `/workflows/executions` filters can match tenant/user metadata.
+  - Preserve existing execution metadata when updating cancelled/error workflow states.
+  - Accept `options.metadata` in server workflow execution request schema.
+  - Fix LibSQL and Cloudflare D1 JSON metadata query comparisons for `metadata` and `metadata.<key>` filters.
+
+- [#1084](https://github.com/VoltAgent/voltagent/pull/1084) [`95ad610`](https://github.com/VoltAgent/voltagent/commit/95ad61091f0f42961b2546457d858e590fd4dfa3) Thanks [@omeraplak](https://github.com/omeraplak)! - Add stream attach support for in-progress workflow executions.
+  - Add `GET /workflows/:id/executions/:executionId/stream` to attach to an active workflow SSE stream.
+  - Add replay support for missed SSE events via `fromSequence` and `Last-Event-ID`.
+  - Keep `POST /workflows/:id/stream` behavior unchanged for starting new executions.
+  - Ensure streamed workflow resume uses a fresh suspend controller so attach clients continue receiving events after resume.
+
+- Updated dependencies [[`f275daf`](https://github.com/VoltAgent/voltagent/commit/f275dafffa16e80deba391ce015fba6f6d6cd876), [`95ad610`](https://github.com/VoltAgent/voltagent/commit/95ad61091f0f42961b2546457d858e590fd4dfa3)]:
+  - @voltagent/core@2.4.4
+
+## 2.1.6
+
+### Patch Changes
+
+- [#1059](https://github.com/VoltAgent/voltagent/pull/1059) [`ec82442`](https://github.com/VoltAgent/voltagent/commit/ec824427858858fa63c8cfeb3b911f943c23ce71) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: add persisted feedback-provided markers for message feedback metadata
+  - `AgentFeedbackMetadata` now supports `provided`, `providedAt`, and `feedbackId`.
+  - Added `Agent.isFeedbackProvided(...)` and `Agent.isMessageFeedbackProvided(...)` helpers.
+  - Added `agent.markFeedbackProvided(...)` to persist a feedback-submitted marker on a stored message so feedback UI can stay hidden after memory reloads.
+  - Added `result.feedback.markFeedbackProvided(...)` and `result.feedback.isProvided()` helper methods for SDK usage.
+  - Updated server response schema to include the new feedback metadata fields.
+
+  ```ts
+  const result = await agent.generateText("How was this answer?", {
+    userId: "user-1",
+    conversationId: "conv-1",
+    feedback: true,
+  });
+
+  if (result.feedback && !result.feedback.isProvided()) {
+    // call after your feedback ingestion succeeds
+    await result.feedback.markFeedbackProvided({
+      feedbackId: "fb_123", // optional
+    });
+  }
+  ```
+
+- Updated dependencies [[`b0482cb`](https://github.com/VoltAgent/voltagent/commit/b0482cb16e3c2aff786581a1291737f772e1d19d), [`f36545c`](https://github.com/VoltAgent/voltagent/commit/f36545c63727e1ae4e52b991e7080747e2988ccc), [`ec82442`](https://github.com/VoltAgent/voltagent/commit/ec824427858858fa63c8cfeb3b911f943c23ce71), [`b0482cb`](https://github.com/VoltAgent/voltagent/commit/b0482cb16e3c2aff786581a1291737f772e1d19d), [`b0482cb`](https://github.com/VoltAgent/voltagent/commit/b0482cb16e3c2aff786581a1291737f772e1d19d), [`9e5ef29`](https://github.com/VoltAgent/voltagent/commit/9e5ef29adbf8f710ce2a55910e781163c56ed8d2)]:
+  - @voltagent/core@2.4.1
+
+## 2.1.5
+
+### Patch Changes
+
+- [#1040](https://github.com/VoltAgent/voltagent/pull/1040) [`5e54d3b`](https://github.com/VoltAgent/voltagent/commit/5e54d3b54e2823479788617ce0a1bb5211260f9b) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: add multi-tenant filters to workflow execution listing (`/workflows/executions`)
+
+  You can now filter workflow execution history by `userId` and metadata fields in addition to
+  existing filters (`workflowId`, `status`, `from`, `to`, `limit`, `offset`).
+
+  ### What's New
+  - Added `userId` filter support for workflow run queries.
+  - Added metadata filtering support:
+    - `metadata` as URL-encoded JSON object
+    - `metadata.<key>` query params (for example: `metadata.tenantId=acme`)
+  - Added status aliases for compatibility:
+    - `success` -> `completed`
+    - `pending` -> `running`
+  - Implemented consistently across storage adapters:
+    - In-memory
+    - PostgreSQL
+    - LibSQL
+    - Supabase
+    - Cloudflare D1
+    - Managed Memory (`@voltagent/voltagent-memory`)
+  - Updated server docs and route descriptions to include new filters.
+
+  ### TypeScript Example
+
+  ```ts
+  const params = new URLSearchParams({
+    workflowId: "order-approval",
+    status: "completed",
+    userId: "user-123",
+    "metadata.tenantId": "acme",
+    "metadata.region": "eu",
+    limit: "20",
+    offset: "0",
+  });
+
+  const response = await fetch(`http://localhost:3141/workflows/executions?${params.toString()}`);
+  const data = await response.json();
+  ```
+
+  ### cURL Examples
+
+  ```bash
+  # Filter by workflow + user + metadata key
+  curl "http://localhost:3141/workflows/executions?workflowId=order-approval&userId=user-123&metadata.tenantId=acme&status=completed&limit=20&offset=0"
+  ```
+
+  ```bash
+  # Filter by metadata JSON object (URL-encoded)
+  curl "http://localhost:3141/workflows/executions?metadata=%7B%22tenantId%22%3A%22acme%22%2C%22region%22%3A%22eu%22%7D"
+  ```
+
+- Updated dependencies [[`5e54d3b`](https://github.com/VoltAgent/voltagent/commit/5e54d3b54e2823479788617ce0a1bb5211260f9b)]:
+  - @voltagent/core@2.3.7
+
+## 2.1.4
+
+### Patch Changes
+
+- [#1025](https://github.com/VoltAgent/voltagent/pull/1025) [`c783943`](https://github.com/VoltAgent/voltagent/commit/c783943fa165734fcadabbd0c6ce12212b3a5969) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: introduce experimental Workspace support with filesystem, sandbox execution, search indexing, and skill discovery; add global workspace defaults and optional sandbox providers (E2B/Daytona). - #1008
+
+  Example:
+
+  ```ts
+  import { Agent, Workspace, LocalSandbox, NodeFilesystemBackend } from "@voltagent/core";
+
+  const workspace = new Workspace({
+    id: "support-workspace",
+    operationTimeoutMs: 30_000,
+    filesystem: {
+      backend: new NodeFilesystemBackend({
+        rootDir: "./.workspace",
+      }),
+    },
+    sandbox: new LocalSandbox({
+      rootDir: "./.sandbox",
+      isolation: { provider: "detect" },
+      cleanupOnDestroy: true,
+    }),
+    search: {
+      autoIndexPaths: ["/notes", "/tickets"],
+    },
+    skills: {
+      rootPaths: ["/skills"],
+    },
+  });
+
+  const agent = new Agent({
+    name: "support-agent",
+    model,
+    instructions: "Use workspace tools to review tickets and summarize findings.",
+    workspace,
+    workspaceToolkits: {
+      filesystem: {
+        toolPolicies: {
+          tools: { write_file: { needsApproval: true } },
+        },
+      },
+    },
+  });
+
+  const { text } = await agent.generateText(
+    [
+      "Scan /tickets and /notes.",
+      "Use workspace_search to find urgent issues from the last week.",
+      "Summarize the top 3 risks and include file paths as citations.",
+    ].join("\n"),
+    { maxSteps: 40 }
+  );
+  ```
+
+- Updated dependencies [[`c783943`](https://github.com/VoltAgent/voltagent/commit/c783943fa165734fcadabbd0c6ce12212b3a5969)]:
+  - @voltagent/core@2.3.5
+
 ## 2.1.3
 
 ### Patch Changes

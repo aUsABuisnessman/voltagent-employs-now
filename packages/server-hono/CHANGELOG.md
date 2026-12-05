@@ -1,5 +1,204 @@
 # @voltagent/server-hono
 
+## 2.0.14
+
+### Patch Changes
+
+- [#1318](https://github.com/VoltAgent/voltagent/pull/1318) [`91abbb4`](https://github.com/VoltAgent/voltagent/commit/91abbb450312d92dc3dd690c0579b5f0325370d9) Thanks [@ruanchaves](https://github.com/ruanchaves)! - Validate workflow ownership before suspend and cancel control routes act on an execution.
+
+  Fixes #1316.
+
+- Updated dependencies [[`a1b4427`](https://github.com/VoltAgent/voltagent/commit/a1b44273b06deba50379a6f8f8a06347439a525f), [`91abbb4`](https://github.com/VoltAgent/voltagent/commit/91abbb450312d92dc3dd690c0579b5f0325370d9)]:
+  - @voltagent/core@2.7.6
+  - @voltagent/server-core@2.1.18
+
+## 2.0.13
+
+### Patch Changes
+
+- [#1241](https://github.com/VoltAgent/voltagent/pull/1241) [`794da98`](https://github.com/VoltAgent/voltagent/commit/794da98f8c1e1e6b7f98ed878333dda86fa58bbe) Thanks [@truffle-dev](https://github.com/truffle-dev)! - fix(server-hono): don't double-prefix basePath when Hono already merged it into route.path
+
+  When a sub-app is mounted via `app.route(basePath, subApp)` or `app.basePath(basePath)`,
+  Hono's internal `_addRoute` calls `mergePath(basePath, path)` and stores the merged
+  result in `route.path`, while still keeping `basePath` on the route as metadata.
+  `extractCustomEndpoints` blindly prepended `basePath` to `route.path`, so a route
+  registered as `/api/hello` with `basePath: "/api"` was logged as `GET /api/api/hello`
+  even though Hono served it correctly at `/api/hello`. Only prepend `basePath` when
+  `route.path` does not already include it.
+
+- Updated dependencies [[`b4cb089`](https://github.com/VoltAgent/voltagent/commit/b4cb089e2405316c3a999ae845e33b1d99d0398c), [`69b78fd`](https://github.com/VoltAgent/voltagent/commit/69b78fd881b39a3f0251a19ea4331d6abdee6309), [`832f094`](https://github.com/VoltAgent/voltagent/commit/832f094931efbb323accab9de1dfa70634c4ec7a), [`99c201b`](https://github.com/VoltAgent/voltagent/commit/99c201b18ee1bb32012dd0d1ca85803fa31b920c)]:
+  - @voltagent/core@2.7.3
+  - @voltagent/server-core@2.1.16
+
+## 2.0.12
+
+### Patch Changes
+
+- [#1224](https://github.com/VoltAgent/voltagent/pull/1224) [`8b09874`](https://github.com/VoltAgent/voltagent/commit/8b09874ceeb6203434ea35f7985016fb77ba7d7e) Thanks [@omeraplak](https://github.com/omeraplak)! - fix(server-hono): generate Swagger schemas with a single Zod instance
+
+  Built-in Swagger route schemas now reuse the same schema definitions with the Zod instance selected
+  by server-hono's OpenAPI compatibility layer. This avoids mixing Zod v3/v4 schema instances and
+  prevents `/doc` from failing during OpenAPI generation.
+
+## 2.0.11
+
+### Patch Changes
+
+- [#1220](https://github.com/VoltAgent/voltagent/pull/1220) [`9adf876`](https://github.com/VoltAgent/voltagent/commit/9adf876cbef4f252c2bbf94106ca7ed41d4b6056) Thanks [@omeraplak](https://github.com/omeraplak)! - fix(server-hono): support Zod v4 record schemas in Swagger docs
+
+  The built-in tool OpenAPI schemas now use explicit record key and value schemas so Zod v4 does not
+  produce undefined record value types during Swagger document generation.
+
+## 2.0.10
+
+### Patch Changes
+
+- [#1218](https://github.com/VoltAgent/voltagent/pull/1218) [`4860832`](https://github.com/VoltAgent/voltagent/commit/48608321ec9a67a6bb0cc93ec93681eab51de9d0) Thanks [@omeraplak](https://github.com/omeraplak)! - feat(agent): expose request headers to dynamic agent configuration
+
+  Dynamic `instructions`, `model`, and `tools` functions now receive a `headers` map in
+  `DynamicValueOptions` when an agent is called through the built-in HTTP endpoints. This makes it
+  possible to configure tenant-aware models and request-scoped tools from headers such as
+  `authorization`, `x-tenant-id`, or `x-user-id` without manually copying them into
+  `options.context`.
+
+  Header names are normalized to lowercase:
+
+  ```ts
+  const agent = new Agent({
+    name: "Tenant Agent",
+    instructions: "You are a tenant-aware assistant.",
+    model: ({ headers }) => {
+      return headers?.["x-tenant-id"] === "enterprise" ? "openai/gpt-4o" : "openai/gpt-4o-mini";
+    },
+    tools: ({ headers }) => {
+      return headers?.authorization ? [createTenantTool(headers.authorization)] : [];
+    },
+  });
+  ```
+
+  For direct in-process calls, pass `requestHeaders`:
+
+  ```ts
+  await agent.generateText("Hello", {
+    requestHeaders: {
+      authorization: "Bearer token",
+      "x-tenant-id": "tenant-1",
+    },
+  });
+  ```
+
+  Fixes #1201
+
+- Updated dependencies [[`4860832`](https://github.com/VoltAgent/voltagent/commit/48608321ec9a67a6bb0cc93ec93681eab51de9d0), [`71c9f84`](https://github.com/VoltAgent/voltagent/commit/71c9f84a9f58b591c453900c7c0a4eda53a08196)]:
+  - @voltagent/core@2.7.1
+  - @voltagent/server-core@2.1.14
+
+## 2.0.9
+
+### Patch Changes
+
+- [#1199](https://github.com/VoltAgent/voltagent/pull/1199) [`b6813e9`](https://github.com/VoltAgent/voltagent/commit/b6813e91aad3e3897a50111039e4adf90cae68a0) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: point A2A agent cards at the JSON-RPC endpoint
+
+  A2A agent cards now advertise `/a2a/{serverId}` instead of the internal
+  `/.well-known/{serverId}/agent-card.json` discovery document. When the card is
+  served through the Hono or Elysia integrations, VoltAgent also resolves that
+  endpoint to an absolute URL based on the incoming request.
+
+- Updated dependencies [[`b6813e9`](https://github.com/VoltAgent/voltagent/commit/b6813e91aad3e3897a50111039e4adf90cae68a0)]:
+  - @voltagent/a2a-server@2.0.3
+  - @voltagent/server-core@2.1.13
+
+## 2.0.8
+
+### Patch Changes
+
+- [`b523a60`](https://github.com/VoltAgent/voltagent/commit/b523a601b29a8522261393a3228ca1c9e6c53379) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: publish the latest Hono server workflow route updates
+
+  ### What's Changed
+  - expose the latest workflow execution endpoints in the Hono server package
+  - include OpenAPI route definitions for attaching to active workflow streams and replaying workflow executions
+  - publish the current `@voltagent/server-hono` route surface so dev-server installs match the latest repo behavior
+
+## 2.0.7
+
+### Patch Changes
+
+- [#1084](https://github.com/VoltAgent/voltagent/pull/1084) [`95ad610`](https://github.com/VoltAgent/voltagent/commit/95ad61091f0f42961b2546457d858e590fd4dfa3) Thanks [@omeraplak](https://github.com/omeraplak)! - Add stream attach support for in-progress workflow executions.
+  - Add `GET /workflows/:id/executions/:executionId/stream` to attach to an active workflow SSE stream.
+  - Add replay support for missed SSE events via `fromSequence` and `Last-Event-ID`.
+  - Keep `POST /workflows/:id/stream` behavior unchanged for starting new executions.
+  - Ensure streamed workflow resume uses a fresh suspend controller so attach clients continue receiving events after resume.
+
+- Updated dependencies [[`f275daf`](https://github.com/VoltAgent/voltagent/commit/f275dafffa16e80deba391ce015fba6f6d6cd876), [`95ad610`](https://github.com/VoltAgent/voltagent/commit/95ad61091f0f42961b2546457d858e590fd4dfa3)]:
+  - @voltagent/core@2.4.4
+  - @voltagent/server-core@2.1.7
+
+## 2.0.6
+
+### Patch Changes
+
+- [#1031](https://github.com/VoltAgent/voltagent/pull/1031) [`2cb15ec`](https://github.com/VoltAgent/voltagent/commit/2cb15ecb49b8569d181bd12bdc96e6927874c4c7) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: include `memory` and `tools` in `configureFullApp` route typings #1028
+
+## 2.0.5
+
+### Patch Changes
+
+- [#1025](https://github.com/VoltAgent/voltagent/pull/1025) [`c783943`](https://github.com/VoltAgent/voltagent/commit/c783943fa165734fcadabbd0c6ce12212b3a5969) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: introduce experimental Workspace support with filesystem, sandbox execution, search indexing, and skill discovery; add global workspace defaults and optional sandbox providers (E2B/Daytona). - #1008
+
+  Example:
+
+  ```ts
+  import { Agent, Workspace, LocalSandbox, NodeFilesystemBackend } from "@voltagent/core";
+
+  const workspace = new Workspace({
+    id: "support-workspace",
+    operationTimeoutMs: 30_000,
+    filesystem: {
+      backend: new NodeFilesystemBackend({
+        rootDir: "./.workspace",
+      }),
+    },
+    sandbox: new LocalSandbox({
+      rootDir: "./.sandbox",
+      isolation: { provider: "detect" },
+      cleanupOnDestroy: true,
+    }),
+    search: {
+      autoIndexPaths: ["/notes", "/tickets"],
+    },
+    skills: {
+      rootPaths: ["/skills"],
+    },
+  });
+
+  const agent = new Agent({
+    name: "support-agent",
+    model,
+    instructions: "Use workspace tools to review tickets and summarize findings.",
+    workspace,
+    workspaceToolkits: {
+      filesystem: {
+        toolPolicies: {
+          tools: { write_file: { needsApproval: true } },
+        },
+      },
+    },
+  });
+
+  const { text } = await agent.generateText(
+    [
+      "Scan /tickets and /notes.",
+      "Use workspace_search to find urgent issues from the last week.",
+      "Summarize the top 3 risks and include file paths as citations.",
+    ].join("\n"),
+    { maxSteps: 40 }
+  );
+  ```
+
+- Updated dependencies [[`c783943`](https://github.com/VoltAgent/voltagent/commit/c783943fa165734fcadabbd0c6ce12212b3a5969)]:
+  - @voltagent/server-core@2.1.4
+  - @voltagent/core@2.3.5
+
 ## 2.0.4
 
 ### Patch Changes

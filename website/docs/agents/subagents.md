@@ -105,7 +105,7 @@ const supervisorAgent = new Agent({
       "Prioritize user experience",
     ],
 
-    // Control whether to include previous agent interactions
+    // Control whether prior sub-agent interactions are injected into supervisor prompt
     includeAgentsMemory: true, // default: true
   },
 });
@@ -126,7 +126,17 @@ const supervisorAgent = new Agent({
     // Configure which sub-agent events to forward
     fullStreamEventForwarding: {
       // Default: ['tool-call', 'tool-result']
-      types: ["tool-call", "tool-result", "text-delta", "reasoning", "source", "error", "finish"],
+      types: [
+        "tool-call",
+        "tool-result",
+        "text-delta",
+        "reasoning-start",
+        "reasoning-delta",
+        "reasoning-end",
+        "source",
+        "error",
+        "finish",
+      ],
     },
   },
 });
@@ -147,7 +157,17 @@ fullStreamEventForwarding: {
 
 // Full visibility - All events including reasoning
 fullStreamEventForwarding: {
-  types: ['tool-call', 'tool-result', 'text-delta', 'reasoning', 'source', 'error', 'finish'],
+  types: [
+    'tool-call',
+    'tool-result',
+    'text-delta',
+    'reasoning-start',
+    'reasoning-delta',
+    'reasoning-end',
+    'source',
+    'error',
+    'finish'
+  ],
 }
 
 // Clean tool names - No agent prefix (add prefix manually when consuming events if desired)
@@ -416,8 +436,23 @@ supervisorConfig: {
 
 ```ts
 supervisorConfig: {
-  includeAgentsMemory: false; // Fresh context each interaction (default: true)
+  includeAgentsMemory: false; // Exclude prior sub-agent interactions from supervisor prompt (default: true)
 }
+```
+
+:::note `includeAgentsMemory` vs `memory: false`
+`includeAgentsMemory` only controls prompt construction for the supervisor. It does not disable conversation memory inside each sub-agent. If you need a stateless sub-agent, set `memory: false` on that sub-agent.
+:::
+
+**Stateless sub-agent:**
+
+```ts
+const writerAgent = new Agent({
+  name: "Writer",
+  instructions: "Write concise drafts.",
+  model: "openai/gpt-4o-mini",
+  memory: false,
+});
 ```
 
 **Configure event forwarding:**
@@ -469,6 +504,7 @@ This tool is automatically added to supervisor agents and handles delegation.
 - **Execution**:
   - Finds the sub-agent instances based on the provided names
   - Calls the `handoffTask` (or `handoffToMultiple`) method internally
+  - Tags delegated sub-agent messages with metadata so supervisor memory reads can exclude sub-agent records
   - Passes the supervisor's agent ID (`parentAgentId`) and history entry ID (`parentHistoryEntryId`) for observability
 - **Returns**:
   - **Always returns an array** of result objects (even for single agent):
@@ -795,15 +831,15 @@ for await (const message of result.toUIMessageStream()) {
 
 **Event Types Reference:**
 
-| Event Type    | Description                      | Default         |
-| ------------- | -------------------------------- | --------------- |
-| `tool-call`   | Tool invocations                 | ✅ Included     |
-| `tool-result` | Tool results                     | ✅ Included     |
-| `text-delta`  | Text chunk generation            | ❌ NOT included |
-| `reasoning`   | Model reasoning (if available)   | ❌ NOT included |
-| `source`      | Retrieved sources (if available) | ❌ NOT included |
-| `error`       | Error events                     | ❌ NOT included |
-| `finish`      | Stream completion                | ❌ NOT included |
+| Event Type                                              | Description                              | Default         |
+| ------------------------------------------------------- | ---------------------------------------- | --------------- |
+| `tool-call`                                             | Tool invocations                         | ✅ Included     |
+| `tool-result`                                           | Tool results                             | ✅ Included     |
+| `text-delta`                                            | Text chunk generation                    | ❌ NOT included |
+| `reasoning-start` / `reasoning-delta` / `reasoning-end` | Model reasoning lifecycle (if available) | ❌ NOT included |
+| `source`                                                | Retrieved sources (if available)         | ❌ NOT included |
+| `error`                                                 | Error events                             | ❌ NOT included |
+| `finish`                                                | Stream completion                        | ❌ NOT included |
 
 ### Observability
 

@@ -29,6 +29,7 @@ import {
   type FinishReason,
   type InferGenerateOutput,
   type LanguageModelUsage,
+  NoOutputGeneratedError,
   type Output,
   type Warning,
   consumeStream,
@@ -87,6 +88,7 @@ import type { Voice } from "../voice";
 import { VoltOpsClient as VoltOpsClientClass } from "../voltops/client";
 import type { VoltOpsClient } from "../voltops/client";
 import type { PromptContent, PromptHelper } from "../voltops/types";
+import { Workspace } from "../workspace";
 import { buildToolErrorResult } from "./error-utils";
 import {
   ToolDeniedError,
@@ -104,8 +106,13 @@ import {
   type EnqueueEvalScoringArgs,
   enqueueEvalScoring as enqueueEvalScoringHelper,
 } from "./eval";
-import type { AgentHooks, OnToolEndHookResult } from "./hooks";
+import type { AgentHooks, OnToolEndHookResult, OnToolErrorHookResult } from "./hooks";
+import { stripDanglingOpenAIReasoningFromModelMessages } from "./model-message-normalizer";
 import { AgentTraceContext, addModelAttributesToSpan } from "./open-telemetry/trace-context";
+import {
+  estimatePromptContextUsage,
+  promptContextUsageEstimateToAttributes,
+} from "./prompt-context-usage";
 import type {
   BaseMessage,
   BaseTool,
@@ -113,19 +120,34 @@ import type {
   ToolExecuteOptions,
   UsageInfo,
 } from "./providers/base/types";
+import { computeRetryDelayMs } from "./retry-after";
+import { coerceStringifiedJsonToolArgs } from "./tool-input-coercion";
 export type { AgentHooks } from "./hooks";
+export type {
+  RuntimeMemoryBehaviorOptions,
+  RuntimeMemoryEnvelope,
+  SemanticMemoryOptions,
+} from "./types";
 import { P, match } from "ts-pattern";
-import type { StopWhen } from "../ai-types";
+import type { PrepareStep, StopWhen } from "../ai-types";
 import type { SamplingPolicy } from "../eval/runtime";
 import type { ConversationStepRecord } from "../memory/types";
 import { applySummarization } from "./apply-summarization";
 import {
   AGENT_REF_CONTEXT_KEY,
   FORCED_TOOL_CHOICE_CONTEXT_KEY,
+  SPECULATIVE_INPUT_GUARDRAIL_CONTEXT_KEY,
   TOOL_ROUTING_CONTEXT_KEY,
   TOOL_ROUTING_SEARCHED_TOOLS_CONTEXT_KEY,
 } from "./context-keys";
 import { ConversationBuffer } from "./conversation-buffer";
+import {
+  createFeedbackHandle as createFeedbackHandleHelper,
+  findFeedbackMessageId as findFeedbackMessageIdHelper,
+  isFeedbackProvided as isFeedbackProvidedHelper,
+  isMessageFeedbackProvided as isMessageFeedbackProvidedHelper,
+  markFeedbackProvided as markFeedbackProvidedHelper,
+} from "./feedback";
 import {
   type NormalizedInputGuardrail,
   type NormalizedOutputGuardrail,
@@ -153,22 +175,36 @@ import {
   createAsyncIterableReadable,
   createGuardrailPipeline,
 } from "./streaming/guardrail-stream";
+import {
+  SpeculativeInputGuardrailRun,
+  applySpeculativeInputGuardrailToFullStream,
+  applySpeculativeInputGuardrailToPartialOutputStream,
+  applySpeculativeInputGuardrailToTextStream,
+  applySpeculativeInputGuardrailToUIStream,
+} from "./streaming/input-guardrail-stream";
 import { SubAgentManager } from "./subagent";
 import type { SubAgentConfig } from "./subagent/types";
 import type { VoltAgentTextStreamPart } from "./subagent/types";
 import type {
+  AgentConversationPersistenceMode,
+  AgentConversationPersistenceOptions,
   AgentEvalConfig,
   AgentEvalOperationType,
+  AgentFeedbackHandle,
   AgentFeedbackMetadata,
   AgentFeedbackOptions,
   AgentFullState,
   AgentGuardrailState,
+  AgentMarkFeedbackProvidedInput,
+  AgentMessageMetadataPersistenceConfig,
+  AgentMessageMetadataPersistenceOptions,
   AgentModelConfig,
   AgentModelValue,
   AgentOptions,
   AgentSummarizationOptions,
   AgentToolRoutingState,
   ApiToolInfo,
+  CommonResolvedRuntimeMemoryOptions,
   DynamicValue,
   DynamicValueOptions,
   InputGuardrail,
@@ -177,15 +213,19 @@ import type {
   OperationContext,
   OutputGuardrail,
   OutputMiddleware,
+  RuntimeMemoryEnvelope,
+  SemanticMemoryOptions,
   SupervisorConfig,
 } from "./types";
 
 const BUFFER_CONTEXT_KEY = Symbol("conversationBuffer");
 const QUEUE_CONTEXT_KEY = Symbol("memoryPersistQueue");
+const CONVERSATION_PERSISTENCE_OPTIONS_KEY = Symbol("conversationPersistenceOptions");
 const STEP_PERSIST_COUNT_KEY = Symbol("persistedStepCount");
 const ABORT_LISTENER_ATTACHED_KEY = Symbol("abortListenerAttached");
 const MIDDLEWARE_RETRY_FEEDBACK_KEY = Symbol("middlewareRetryFeedback");
 const STREAM_RESPONSE_MESSAGE_ID_KEY = Symbol("streamResponseMessageId");
+const STEP_RESPONSE_MESSAGE_FINGERPRINTS_KEY = Symbol("stepResponseMessageFingerprints");
 const DEFAULT_FEEDBACK_KEY = "satisfaction";
 const DEFAULT_CONVERSATION_TITLE_PROMPT = [
   "You generate concise titles for new conversations.",
@@ -197,13 +237,191 @@ const DEFAULT_CONVERSATION_TITLE_MAX_CHARS = 80;
 const CONVERSATION_TITLE_INPUT_MAX_CHARS = 2000;
 const DEFAULT_TOOL_SEARCH_TOP_K = 1;
 
+type ResolvedConversationPersistenceOptions = {
+  mode: AgentConversationPersistenceMode;
+  debounceMs: number;
+  flushOnToolResult: boolean;
+};
+
+const DEFAULT_CONVERSATION_PERSISTENCE_OPTIONS: ResolvedConversationPersistenceOptions = {
+  mode: "step",
+  debounceMs: 200,
+  flushOnToolResult: true,
+};
+
+type ResolvedMessageMetadataPersistenceOptions = {
+  usage: boolean;
+  finishReason: boolean;
+};
+
+const DEFAULT_MESSAGE_METADATA_PERSISTENCE_OPTIONS: ResolvedMessageMetadataPersistenceOptions = {
+  usage: false,
+  finishReason: false,
+};
+
 type ResponseMessage = AssistantModelMessage | ToolModelMessage;
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null;
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  isRecord(value) && !Array.isArray(value);
+
+const stringIncludesTemperature = (value: unknown): boolean =>
+  typeof value === "string" && value.toLowerCase().includes("temperature");
+
+const isTemperatureWarning = (warning: Warning): boolean => {
+  const warningRecord: Record<string, unknown> = warning;
+  const warningType = warningRecord.type;
+
+  if (typeof warningType !== "string") {
+    return false;
+  }
+
+  if (warningType === "unsupported-setting") {
+    return stringIncludesTemperature(warningRecord.setting);
+  }
+
+  if (warningType === "unsupported" || warningType === "compatibility") {
+    return (
+      stringIncludesTemperature(warningRecord.feature) ||
+      stringIncludesTemperature(warningRecord.details)
+    );
+  }
+
+  return (
+    stringIncludesTemperature(warningRecord.details) ||
+    stringIncludesTemperature(warningRecord.message)
+  );
+};
+
 const hasNonEmptyString = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0;
+
+const firstNonBlank = (...values: Array<unknown>): string | undefined => {
+  for (const value of values) {
+    if (hasNonEmptyString(value)) {
+      return value;
+    }
+  }
+  return undefined;
+};
+
+const firstDefined = <T>(...values: Array<T | null | undefined>): T | undefined => {
+  for (const value of values) {
+    if (value !== null && value !== undefined) {
+      return value;
+    }
+  }
+  return undefined;
+};
+
+type OpenRouterUsageCost = {
+  cost?: number;
+  isByok?: boolean;
+  upstreamInferenceCost?: number;
+  upstreamInferenceInputCost?: number;
+  upstreamInferenceOutputCost?: number;
+};
+
+const toFiniteNumber = (value: unknown): number | undefined => {
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : undefined;
+  }
+  if (typeof value === "string") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+};
+
+const toBoolean = (value: unknown): boolean | undefined => {
+  if (typeof value === "boolean") {
+    return value;
+  }
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === "true") return true;
+    if (normalized === "false") return false;
+  }
+  return undefined;
+};
+
+const extractOpenRouterUsageCost = (providerMetadata: unknown): OpenRouterUsageCost | undefined => {
+  if (!isPlainObject(providerMetadata)) {
+    return undefined;
+  }
+
+  const openRouterMetadata = isPlainObject(providerMetadata.openrouter)
+    ? providerMetadata.openrouter
+    : undefined;
+  const usage =
+    openRouterMetadata && isPlainObject(openRouterMetadata.usage)
+      ? openRouterMetadata.usage
+      : undefined;
+
+  if (!usage) {
+    return undefined;
+  }
+
+  const costDetails = firstDefined(
+    isPlainObject(usage.costDetails) ? usage.costDetails : undefined,
+    isPlainObject(usage.cost_details) ? usage.cost_details : undefined,
+  );
+
+  const result: OpenRouterUsageCost = {
+    cost: toFiniteNumber(usage.cost),
+    isByok: firstDefined(toBoolean(usage.isByok), toBoolean(usage.is_byok)),
+    upstreamInferenceCost: firstDefined(
+      toFiniteNumber(costDetails?.upstreamInferenceCost),
+      toFiniteNumber(costDetails?.upstream_inference_cost),
+    ),
+    upstreamInferenceInputCost: firstDefined(
+      toFiniteNumber(costDetails?.upstreamInferenceInputCost),
+      toFiniteNumber(costDetails?.upstream_inference_input_cost),
+    ),
+    upstreamInferenceOutputCost: firstDefined(
+      toFiniteNumber(costDetails?.upstreamInferenceOutputCost),
+      toFiniteNumber(costDetails?.upstream_inference_output_cost),
+    ),
+  };
+
+  return Object.values(result).some((value) => value !== undefined) ? result : undefined;
+};
+
+type GenerationErrorDetails = {
+  usage?: LanguageModelUsage;
+  providerMetadata?: unknown;
+  finishReason?: string;
+};
+
+const toLanguageModelUsage = (value: unknown): LanguageModelUsage | undefined =>
+  isPlainObject(value) ? (value as LanguageModelUsage) : undefined;
+
+const extractGenerationErrorDetails = (error: unknown): GenerationErrorDetails => {
+  const metadata = isRecord(error) && isPlainObject(error.metadata) ? error.metadata : undefined;
+  const originalError = isRecord(error) ? error.originalError : undefined;
+
+  const usage = firstDefined(
+    isRecord(error) ? toLanguageModelUsage(error.usage) : undefined,
+    metadata ? toLanguageModelUsage(metadata.usage) : undefined,
+    isRecord(originalError) ? toLanguageModelUsage(originalError.usage) : undefined,
+  );
+
+  const providerMetadata = firstDefined(
+    metadata?.providerMetadata,
+    isRecord(error) ? error.providerMetadata : undefined,
+    isRecord(originalError) ? originalError.providerMetadata : undefined,
+  );
+
+  const finishReason = firstNonBlank(
+    isRecord(error) ? error.finishReason : undefined,
+    metadata?.finishReason,
+    isRecord(originalError) ? originalError.finishReason : undefined,
+  );
+
+  return { usage, providerMetadata, finishReason };
+};
 
 const isAssistantContentPart = (value: unknown): boolean => {
   if (!isRecord(value)) {
@@ -272,6 +490,126 @@ const filterResponseMessages = (messages: unknown): ModelMessage[] | undefined =
 
   const filtered = messages.filter(isResponseMessage);
   return filtered.length > 0 ? filtered : undefined;
+};
+
+const resolveWorkspace = (workspace: AgentOptions["workspace"]): Workspace | undefined => {
+  if (!workspace) {
+    return undefined;
+  }
+
+  if (workspace instanceof Workspace) {
+    return workspace;
+  }
+
+  return new Workspace(workspace);
+};
+
+const buildWorkspaceToolkits = (
+  workspace: Workspace | undefined,
+  options: AgentOptions["workspaceToolkits"],
+): Toolkit[] => {
+  if (!workspace || options === false) {
+    return [];
+  }
+
+  const includeDefaults = options === undefined;
+  const toolkits: Toolkit[] = [];
+
+  const filesystemOptions = includeDefaults ? {} : options?.filesystem;
+  if (includeDefaults || filesystemOptions !== undefined) {
+    if (filesystemOptions !== false) {
+      toolkits.push(workspace.createFilesystemToolkit(filesystemOptions || {}));
+    }
+  }
+
+  const sandboxOptions = includeDefaults ? {} : options?.sandbox;
+  if (includeDefaults || sandboxOptions !== undefined) {
+    if (sandboxOptions !== false) {
+      toolkits.push(workspace.createSandboxToolkit(sandboxOptions || {}));
+    }
+  }
+
+  const searchOptions = includeDefaults ? {} : options?.search;
+  if (includeDefaults || searchOptions !== undefined) {
+    if (searchOptions !== false) {
+      toolkits.push(workspace.createSearchToolkit(searchOptions || {}));
+    }
+  }
+
+  const skillsOptions = includeDefaults ? {} : options?.skills;
+  if (includeDefaults || skillsOptions !== undefined) {
+    if (skillsOptions !== false) {
+      toolkits.push(workspace.createSkillsToolkit(skillsOptions || {}));
+    }
+  }
+
+  return toolkits;
+};
+
+const composePrepareMessagesHooks = (
+  hooks: Array<AgentHooks["onPrepareMessages"] | null | undefined>,
+): AgentHooks["onPrepareMessages"] | undefined => {
+  const sequence = hooks.filter((hook): hook is NonNullable<AgentHooks["onPrepareMessages"]> =>
+    Boolean(hook),
+  );
+  if (sequence.length === 0) {
+    return undefined;
+  }
+
+  return async (args) => {
+    let currentArgs = args;
+    for (const hook of sequence) {
+      const result = await hook(currentArgs);
+      if (result?.messages) {
+        currentArgs = { ...currentArgs, messages: result.messages };
+      }
+    }
+    return { messages: currentArgs.messages };
+  };
+};
+
+const isWorkspaceSkillsToolkitEnabled = (options: AgentOptions["workspaceToolkits"]): boolean => {
+  if (options === false) {
+    return false;
+  }
+  if (options === undefined) {
+    return true;
+  }
+  if (options.skills === undefined) {
+    return false;
+  }
+  return options.skills !== false;
+};
+
+type WorkspaceSkillsPromptResolutionOptions = Pick<
+  AgentOptions,
+  "hooks" | "workspaceSkillsPrompt" | "workspaceToolkits"
+>;
+
+const resolveWorkspaceSkillsPromptHook = (
+  workspace: Workspace | undefined,
+  options: WorkspaceSkillsPromptResolutionOptions,
+): AgentHooks["onPrepareMessages"] | undefined => {
+  const existingHook = options.hooks?.onPrepareMessages;
+  if (!workspace?.skills) {
+    return existingHook;
+  }
+
+  const promptConfig = options.workspaceSkillsPrompt;
+  if (promptConfig === false) {
+    return existingHook;
+  }
+
+  const hasExplicitPromptConfig = promptConfig !== undefined;
+  if (!hasExplicitPromptConfig && !isWorkspaceSkillsToolkitEnabled(options.workspaceToolkits)) {
+    return existingHook;
+  }
+
+  const promptOptions =
+    typeof promptConfig === "object" && promptConfig !== null ? promptConfig : {};
+
+  const skillsPromptHook = workspace.createSkillsPromptHook(promptOptions).onPrepareMessages;
+  return composePrepareMessagesHooks([existingHook, skillsPromptHook]);
 };
 
 const searchToolsParameters = z.object({
@@ -362,6 +700,8 @@ export type StreamTextResultWithContext<
   readonly textStream: AIStreamTextResult<TOOLS, any>["textStream"];
   readonly fullStream: AsyncIterable<VoltAgentTextStreamPart<TOOLS>>;
   readonly usage: AIStreamTextResult<TOOLS, any>["usage"];
+  readonly totalUsage: AIStreamTextResult<TOOLS, any>["totalUsage"];
+  readonly steps: AIStreamTextResult<TOOLS, any>["steps"];
   readonly finishReason: AIStreamTextResult<TOOLS, any>["finishReason"];
   // Partial output stream for streaming structured objects
   readonly partialOutputStream?: AIStreamTextResult<TOOLS, any>["partialOutputStream"];
@@ -373,7 +713,7 @@ export type StreamTextResultWithContext<
   // Additional context field
   context: Map<string | symbol, unknown>;
   // Feedback metadata for the trace, if enabled
-  feedback?: AgentFeedbackMetadata | null;
+  feedback?: AgentFeedbackHandle | null;
 } & Record<never, OUTPUT>;
 
 /**
@@ -415,7 +755,7 @@ export interface GenerateTextResultWithContext<
   experimental_output: OutputValue<OUTPUT>;
   output: OutputValue<OUTPUT>;
   // Feedback metadata for the trace, if enabled
-  feedback?: AgentFeedbackMetadata | null;
+  feedback?: AgentFeedbackHandle | null;
 }
 
 type LLMOperation =
@@ -532,12 +872,31 @@ function isAsyncIterable(value: unknown): value is AsyncIterable<unknown> {
  * Base options for all generation methods
  * Extends AI SDK's CallSettings for full compatibility
  */
-export interface BaseGenerationOptions extends Partial<CallSettings> {
+export interface BaseGenerationOptions<TProviderOptions extends ProviderOptions = ProviderOptions>
+  extends Partial<CallSettings> {
   // === VoltAgent Specific ===
   // Context
+  /**
+   * Runtime memory envelope for per-call memory identity and behavior overrides.
+   */
+  memory?: RuntimeMemoryEnvelope;
+  /**
+   * @deprecated Use `memory.userId` instead.
+   */
   userId?: string;
+  /**
+   * @deprecated Use `memory.conversationId` instead.
+   */
   conversationId?: string;
   context?: ContextInput;
+  /**
+   * HTTP request headers associated with this call.
+   *
+   * Server adapters populate this from the incoming request and expose it to
+   * dynamic `model`, `instructions`, and `tools` callbacks as `headers`.
+   * This is separate from AI SDK/provider `headers`.
+   */
+  requestHeaders?: Record<string, string>;
   elicitation?: (request: unknown) => Promise<unknown>;
 
   // Parent tracking
@@ -547,15 +906,24 @@ export interface BaseGenerationOptions extends Partial<CallSettings> {
   inheritParentSpan?: boolean; // Use active VoltAgent span if parentSpan is not provided
 
   // Memory
+  /**
+   * @deprecated Use `memory.options.contextLimit` instead.
+   */
   contextLimit?: number;
 
   // Semantic memory options
-  semanticMemory?: {
-    enabled?: boolean;
-    semanticLimit?: number;
-    semanticThreshold?: number;
-    mergeStrategy?: "prepend" | "append" | "interleave";
-  };
+  /**
+   * @deprecated Use `memory.options.semanticMemory` instead.
+   */
+  semanticMemory?: SemanticMemoryOptions;
+  /**
+   * @deprecated Use `memory.options.conversationPersistence` instead.
+   */
+  conversationPersistence?: AgentConversationPersistenceOptions;
+  /**
+   * @deprecated Use `memory.options.messageMetadataPersistence` instead.
+   */
+  messageMetadataPersistence?: AgentMessageMetadataPersistenceConfig;
 
   // Steps control
   maxSteps?: number;
@@ -588,7 +956,7 @@ export interface BaseGenerationOptions extends Partial<CallSettings> {
   maxMiddlewareRetries?: number;
 
   // Provider-specific options
-  providerOptions?: ProviderOptions;
+  providerOptions?: TProviderOptions;
 
   // Structured output (for schema-guided generation)
   output?: OutputSpec;
@@ -607,26 +975,36 @@ export interface BaseGenerationOptions extends Partial<CallSettings> {
    * Tool choice strategy for AI SDK calls.
    */
   toolChoice?: ToolChoice<Record<string, unknown>>;
+
+  /**
+   * Step preparation callback (ai-sdk `prepareStep`).
+   * Called before each step to control tool availability, tool choice, etc.
+   * Overrides the agent-level `prepareStep` if provided.
+   */
+  prepareStep?: PrepareStep;
 }
 
-export type GenerateTextOptions<OUTPUT extends OutputSpec = OutputSpec> = Omit<
-  BaseGenerationOptions,
-  "output"
-> & {
+export type GenerateTextOptions<
+  OUTPUT extends OutputSpec = OutputSpec,
+  TProviderOptions extends ProviderOptions = ProviderOptions,
+> = Omit<BaseGenerationOptions<TProviderOptions>, "output"> & {
   output?: OUTPUT;
 };
-export type StreamTextOptions = BaseGenerationOptions & {
-  onFinish?: (result: any) => void | Promise<void>;
-  /**
-   * When true, avoids wiring the HTTP abort signal into the stream so clients can resume later.
-   * Use with a resumable stream store to prevent orphaned streams.
-   */
-  resumableStream?: boolean;
-};
-export type GenerateObjectOptions = BaseGenerationOptions;
-export type StreamObjectOptions = BaseGenerationOptions & {
-  onFinish?: (result: any) => void | Promise<void>;
-};
+export type StreamTextOptions<TProviderOptions extends ProviderOptions = ProviderOptions> =
+  BaseGenerationOptions<TProviderOptions> & {
+    onFinish?: (result: any) => void | Promise<void>;
+    /**
+     * When true, avoids wiring the HTTP abort signal into the stream so clients can resume later.
+     * Use with a resumable stream store to prevent orphaned streams.
+     */
+    resumableStream?: boolean;
+  };
+export type GenerateObjectOptions<TProviderOptions extends ProviderOptions = ProviderOptions> =
+  BaseGenerationOptions<TProviderOptions>;
+export type StreamObjectOptions<TProviderOptions extends ProviderOptions = ProviderOptions> =
+  BaseGenerationOptions<TProviderOptions> & {
+    onFinish?: (result: any) => void | Promise<void>;
+  };
 
 // ============================================================================
 // Agent Implementation
@@ -639,12 +1017,13 @@ export class Agent {
   readonly instructions: InstructionsDynamicValue;
   readonly model: AgentModelValue;
   readonly dynamicTools?: DynamicValue<(Tool<any, any> | Toolkit)[]>;
-  readonly hooks: AgentHooks;
+  hooks: AgentHooks;
   readonly temperature?: number;
   readonly maxOutputTokens?: number;
-  readonly maxSteps: number;
+  maxSteps: number;
   readonly maxRetries: number;
   readonly stopWhen?: StopWhen;
+  readonly prepareStep?: PrepareStep;
   readonly markdown: boolean;
   readonly inheritParentSpan: boolean;
   readonly voice?: Voice;
@@ -657,6 +1036,15 @@ export class Agent {
   private readonly memory?: Memory | false;
   private readonly memoryConfigured: boolean;
   private readonly summarization?: AgentSummarizationOptions | false;
+  private conversationPersistence: ResolvedConversationPersistenceOptions;
+  private readonly messageMetadataPersistence: ResolvedMessageMetadataPersistenceOptions;
+  private conversationPersistenceConfigured: boolean;
+  private workspace?: Workspace;
+  private readonly workspaceConfigured: boolean;
+  private readonly workspaceToolkitOptions: AgentOptions["workspaceToolkits"];
+  private readonly workspaceSkillsPromptOption: AgentOptions["workspaceSkillsPrompt"];
+  private readonly configuredHooks?: AgentHooks;
+  private readonly maxStepsConfigured: boolean;
   private defaultObservability?: VoltAgentObservability;
   private readonly toolManager: ToolManager;
   private readonly toolPoolManager: ToolManager;
@@ -686,12 +1074,25 @@ export class Agent {
     this.instructions = options.instructions;
     this.model = options.model;
     this.dynamicTools = typeof options.tools === "function" ? options.tools : undefined;
-    this.hooks = options.hooks || {};
+    this.workspaceConfigured = options.workspace !== undefined;
+    this.workspaceToolkitOptions = options.workspaceToolkits;
+    this.workspaceSkillsPromptOption = options.workspaceSkillsPrompt;
+    this.configuredHooks = options.hooks;
+    this.maxStepsConfigured = options.maxSteps !== undefined;
+    const globalWorkspace = AgentRegistry.getInstance().getGlobalWorkspace();
+    const workspaceOption = options.workspace === undefined ? globalWorkspace : options.workspace;
+    this.workspace = resolveWorkspace(workspaceOption);
+    const onPrepareMessages = resolveWorkspaceSkillsPromptHook(this.workspace, options);
+    this.hooks = onPrepareMessages
+      ? { ...(options.hooks || {}), onPrepareMessages }
+      : options.hooks || {};
     this.temperature = options.temperature;
     this.maxOutputTokens = options.maxOutputTokens;
-    this.maxSteps = options.maxSteps || 5;
+    const defaultMaxSteps = this.workspace ? 100 : 5;
+    this.maxSteps = options.maxSteps ?? defaultMaxSteps;
     this.maxRetries = options.maxRetries ?? DEFAULT_LLM_MAX_RETRIES;
     this.stopWhen = options.stopWhen;
+    this.prepareStep = options.prepareStep;
     this.markdown = options.markdown ?? false;
     this.inheritParentSpan = options.inheritParentSpan ?? true;
     this.voice = options.voice;
@@ -720,6 +1121,12 @@ export class Agent {
       options.logger,
     );
 
+    // Allow standalone Agent usage (without VoltAgent wrapper) to initialize
+    // remote observability processors that depend on the global VoltOps client.
+    if (this.voltOpsClient && !AgentRegistry.getInstance().getGlobalVoltOpsClient()) {
+      AgentRegistry.getInstance().setGlobalVoltOpsClient(this.voltOpsClient);
+    }
+
     // Log agent creation
     this.logger.debug(`Agent created: ${this.name}`, {
       event: LogEvents.AGENT_CREATED,
@@ -734,6 +1141,14 @@ export class Agent {
     this.memoryConfigured = options.memory !== undefined;
     this.memory = options.memory;
     this.summarization = options.summarization;
+    this.conversationPersistenceConfigured = options.conversationPersistence !== undefined;
+    this.conversationPersistence = this.normalizeConversationPersistenceOptions(
+      options.conversationPersistence,
+    );
+    this.messageMetadataPersistence = this.normalizeMessageMetadataPersistenceOptions(
+      options.messageMetadataPersistence,
+    );
+    // workspace resolved above to set default maxSteps
 
     // Initialize memory manager
     const resolvedMemory = this.memoryConfigured
@@ -750,11 +1165,16 @@ export class Agent {
       titleGenerator,
     );
 
+    const workspaceToolkits = buildWorkspaceToolkits(this.workspace, options.workspaceToolkits);
+
     // Initialize tool manager with static tools
     const staticTools = typeof options.tools === "function" ? [] : options.tools;
     this.toolManager = new ToolManager(staticTools, this.logger);
     if (options.toolkits) {
       this.toolManager.addItems(options.toolkits);
+    }
+    if (workspaceToolkits.length > 0) {
+      this.toolManager.addItems(workspaceToolkits);
     }
     this.toolPoolManager = new ToolManager([], this.logger);
     this.applyToolRoutingConfig(this.toolRouting);
@@ -777,9 +1197,12 @@ export class Agent {
   /**
    * Generate text response
    */
-  async generateText<OUTPUT extends OutputSpec = OutputSpec>(
+  async generateText<
+    OUTPUT extends OutputSpec = OutputSpec,
+    TProviderOptions extends ProviderOptions = ProviderOptions,
+  >(
     input: string | UIMessage[] | BaseMessage[],
-    options?: GenerateTextOptions<OUTPUT>,
+    options?: GenerateTextOptions<OUTPUT, TProviderOptions>,
   ): Promise<GenerateTextResultWithContext<ToolSet, OUTPUT>> {
     const startTime = Date.now();
     const oc = this.createOperationContext(input, options);
@@ -787,6 +1210,7 @@ export class Agent {
     const feedbackOptions = this.resolveFeedbackOptions(options);
     const feedbackClient = feedbackOptions ? this.getFeedbackClient() : undefined;
     const shouldDeferPersist = Boolean(feedbackOptions && feedbackClient);
+    const shouldPersistMemory = this.shouldPersistMemoryForContext(oc);
     let feedbackMetadata: AgentFeedbackMetadata | null = null;
 
     // Wrap entire execution in root span for trace context
@@ -828,7 +1252,8 @@ export class Agent {
 
             const { messages, uiMessages, modelName, tools, maxSteps } =
               await this.prepareExecution(effectiveInput, oc, options);
-            const contextLimit = options?.contextLimit;
+            const resolvedMemory = this.resolveMemoryRuntimeOptions(options, oc);
+            const contextLimit = resolvedMemory.contextLimit;
 
             // Add model attributes and all options
             addModelAttributesToSpan(
@@ -894,17 +1319,28 @@ export class Agent {
             const {
               userId,
               conversationId,
+              memory: _memory,
               context, // Explicitly exclude to prevent collision with AI SDK's future 'context' field
+              requestHeaders: _requestHeaders,
               parentAgentId,
               parentOperationContext,
               hooks,
               feedback: _feedback,
               maxSteps: userMaxSteps,
               tools: userTools,
+              contextLimit: _contextLimit,
+              semanticMemory: _semanticMemory,
+              conversationPersistence: _conversationPersistence,
+              messageMetadataPersistence: _messageMetadataPersistence,
               output,
               providerOptions,
               ...aiSDKOptions
             } = options || {};
+
+            // Apply agent-level prepareStep as default (per-call overrides)
+            if (this.prepareStep && !aiSDKOptions.prepareStep) {
+              aiSDKOptions.prepareStep = this.prepareStep as AITextCallOptions["prepareStep"];
+            }
 
             const forcedToolChoice = oc.systemContext.get(FORCED_TOOL_CHOICE_CONTEXT_KEY) as
               | ToolChoice<Record<string, unknown>>
@@ -968,17 +1404,31 @@ export class Agent {
                     }),
                   );
 
+                  await this.ensureStructuredOutputGenerated({
+                    result: response,
+                    output,
+                    tools,
+                    maxSteps,
+                  });
+
                   const resolvedProviderUsage = response.usage
                     ? await Promise.resolve(response.usage)
                     : undefined;
                   finalizeLLMSpan(SpanStatusCode.OK, {
                     usage: resolvedProviderUsage,
                     finishReason: response.finishReason,
+                    providerMetadata: (response as { providerMetadata?: unknown }).providerMetadata,
                   });
 
                   return response;
                 } catch (error) {
-                  finalizeLLMSpan(SpanStatusCode.ERROR, { message: (error as Error).message });
+                  const errorDetails = extractGenerationErrorDetails(error);
+                  finalizeLLMSpan(SpanStatusCode.ERROR, {
+                    message: (error as Error).message,
+                    usage: errorDetails.usage,
+                    finishReason: errorDetails.finishReason,
+                    providerMetadata: errorDetails.providerMetadata,
+                  });
                   throw error;
                 }
               },
@@ -998,10 +1448,26 @@ export class Agent {
               usage: providerUsage,
               totalUsage: (result as { totalUsage?: LanguageModelUsage }).totalUsage,
             });
+            this.recordRootSpanUsageAndProviderCost(
+              oc.traceContext,
+              usageForFinish,
+              (result as { providerMetadata?: unknown }).providerMetadata,
+            );
             const { toolCalls: aggregatedToolCalls, toolResults: aggregatedToolResults } =
               this.collectToolDataFromResult(result);
 
             const usageInfo = convertUsage(usageForFinish);
+            const persistedAssistantMetadata = this.buildPersistedAssistantMessageMetadata({
+              oc,
+              usage: usageInfo,
+              finishReason: result.finishReason ?? null,
+            });
+            const responseMessages = filterResponseMessages(result.response?.messages);
+            this.applyMetadataToLastAssistantMessage({
+              buffer,
+              metadata: persistedAssistantMetadata,
+              responseMessages,
+            });
             const middlewareText = await runOutputMiddlewares<string>(
               result.text,
               oc,
@@ -1016,9 +1482,9 @@ export class Agent {
               },
             );
 
-            this.recordStepResults(result.steps, oc);
+            void this.recordStepResults(result.steps, oc);
 
-            if (!shouldDeferPersist) {
+            if (!shouldDeferPersist && shouldPersistMemory) {
               await persistQueue.flush(buffer, oc);
             }
 
@@ -1040,7 +1506,9 @@ export class Agent {
               agent: this,
               output: {
                 text: finalText,
-                usage: usageInfo,
+                usage: providerUsage,
+                totalUsage: (result as { totalUsage?: LanguageModelUsage }).totalUsage,
+                steps: result.steps,
                 providerResponse: result.response,
                 finishReason: result.finishReason,
                 warnings: result.warnings,
@@ -1070,8 +1538,6 @@ export class Agent {
               },
             );
 
-            // Add usage to span
-            this.setTraceContextUsage(oc.traceContext, usageForFinish);
             oc.traceContext.setOutput(finalText);
             oc.traceContext.setFinishReason(result.finishReason);
 
@@ -1118,16 +1584,31 @@ export class Agent {
               }
             }
 
-            if (shouldDeferPersist) {
+            if (shouldDeferPersist && shouldPersistMemory) {
               await persistQueue.flush(buffer, oc);
             }
+
+            const feedbackValue = (() => {
+              if (!feedbackMetadata) {
+                return null;
+              }
+              const metadata = feedbackMetadata;
+              return createFeedbackHandleHelper({
+                metadata,
+                defaultUserId: oc.userId,
+                defaultConversationId: oc.conversationId,
+                resolveMessageId: () =>
+                  findFeedbackMessageIdHelper(buffer.getAllMessages(), metadata),
+                markFeedbackProvided: (input) => this.markFeedbackProvided(input),
+              });
+            })();
 
             return cloneGenerateTextResultWithContext(result, {
               text: finalText,
               context: oc.context,
               toolCalls: aggregatedToolCalls,
               toolResults: aggregatedToolResults,
-              feedback: feedbackMetadata,
+              feedback: feedbackValue,
             });
           } catch (error) {
             if (this.shouldRetryMiddleware(error, middlewareRetryCount, maxMiddlewareRetries)) {
@@ -1185,6 +1666,20 @@ export class Agent {
               completionTokens: 0,
               totalTokens: 0,
             };
+            const providerUsage: LanguageModelUsage = {
+              inputTokens: 0,
+              outputTokens: 0,
+              totalTokens: 0,
+              inputTokenDetails: {
+                noCacheTokens: 0,
+                cacheReadTokens: 0,
+                cacheWriteTokens: 0,
+              },
+              outputTokenDetails: {
+                textTokens: 0,
+                reasoningTokens: 0,
+              },
+            };
 
             // Apply guardrails to bailed result
             const finalText = await executeOutputGuardrails({
@@ -1206,7 +1701,8 @@ export class Agent {
               agent: this,
               output: {
                 text: finalText,
-                usage: usageInfo,
+                usage: providerUsage,
+                totalUsage: providerUsage,
                 providerResponse: undefined as any,
                 finishReason: "bail" as any,
                 warnings: undefined,
@@ -1216,12 +1712,13 @@ export class Agent {
               context: oc,
             });
 
-            this.recordStepResults(undefined, oc);
+            void this.recordStepResults(undefined, oc);
 
             // Return bailed result as successful generation
             return {
               text: finalText,
-              usage: usageInfo,
+              usage: providerUsage,
+              totalUsage: providerUsage,
               finishReason: "bail" as any,
               warnings: undefined,
               response: {} as any,
@@ -1249,22 +1746,25 @@ export class Agent {
   /**
    * Stream text response
    */
-  async streamText(
+  async streamText<TProviderOptions extends ProviderOptions = ProviderOptions>(
     input: string | UIMessage[] | BaseMessage[],
-    options?: StreamTextOptions,
+    options?: StreamTextOptions<TProviderOptions>,
   ): Promise<StreamTextResultWithContext> {
     const startTime = Date.now();
     const oc = this.createOperationContext(input, options);
     const feedbackOptions = this.resolveFeedbackOptions(options);
     const feedbackClient = feedbackOptions ? this.getFeedbackClient() : undefined;
     const shouldDeferPersist = Boolean(feedbackOptions && feedbackClient);
+    const shouldPersistMemory = this.shouldPersistMemoryForContext(oc);
     const feedbackDeferred = feedbackOptions
       ? createDeferred<AgentFeedbackMetadata | null>()
       : null;
-    let feedbackValue: AgentFeedbackMetadata | null = null;
+    let feedbackMetadataValue: AgentFeedbackMetadata | null = null;
+    let feedbackValue: AgentFeedbackHandle | null = null;
     let feedbackResolved = false;
     let feedbackFinalizeRequested = false;
     let feedbackApplied = false;
+    let feedbackCancelled = false;
     let latestResponseMessages: ModelMessage[] | undefined;
     const resolveFeedbackDeferred = (value: AgentFeedbackMetadata | null) => {
       if (!feedbackDeferred || feedbackResolved) {
@@ -1300,7 +1800,7 @@ export class Agent {
             { requirePending: true },
           );
         }
-        if (shouldDeferPersist) {
+        if (shouldDeferPersist && shouldPersistMemory) {
           void persistQueue.flush(buffer, oc).catch((error) => {
             oc.logger?.debug?.("Failed to persist feedback metadata", { error });
           });
@@ -1311,7 +1811,21 @@ export class Agent {
       if (feedbackPromise) {
         feedbackPromise
           .then((metadata) => {
-            feedbackValue = metadata;
+            if (feedbackCancelled) {
+              resolveFeedbackDeferred(null);
+              return;
+            }
+            feedbackMetadataValue = metadata;
+            feedbackValue = metadata
+              ? createFeedbackHandleHelper({
+                  metadata,
+                  defaultUserId: oc.userId,
+                  defaultConversationId: oc.conversationId,
+                  resolveMessageId: () =>
+                    findFeedbackMessageIdHelper(buffer.getAllMessages(), metadata),
+                  markFeedbackProvided: (input) => this.markFeedbackProvided(input),
+                })
+              : null;
             resolveFeedbackDeferred(metadata);
             if (feedbackFinalizeRequested) {
               scheduleFeedbackPersist(metadata);
@@ -1322,6 +1836,7 @@ export class Agent {
         resolveFeedbackDeferred(null);
       }
       let effectiveInput: typeof input = input;
+      let speculativeInputGuardrail: SpeculativeInputGuardrailRun | null = null;
       try {
         while (true) {
           try {
@@ -1371,13 +1886,38 @@ export class Agent {
           }
         }
 
+        const blockingInputGuardrails = guardrailSet.input.filter(
+          (guardrail) => guardrail.execution !== "parallel",
+        );
+        const parallelInputGuardrails = guardrailSet.input.filter(
+          (guardrail) => guardrail.execution === "parallel",
+        );
+
         effectiveInput = await executeInputGuardrails(
           effectiveInput,
           oc,
-          guardrailSet.input,
+          blockingInputGuardrails,
           "streamText",
           this,
         );
+
+        if (parallelInputGuardrails.length > 0) {
+          speculativeInputGuardrail = new SpeculativeInputGuardrailRun({
+            input: effectiveInput,
+            operationContext: oc,
+            guardrails: parallelInputGuardrails,
+            operation: "streamText",
+            agent: this,
+            buffer,
+            onBlock: () => {
+              feedbackCancelled = true;
+              feedbackMetadataValue = null;
+              feedbackValue = null;
+              resolveFeedbackDeferred(null);
+            },
+          });
+          oc.systemContext.set(SPECULATIVE_INPUT_GUARDRAIL_CONTEXT_KEY, speculativeInputGuardrail);
+        }
 
         // No need to initialize stream collection anymore - we'll use UIMessageStreamWriter
 
@@ -1386,7 +1926,8 @@ export class Agent {
           oc,
           options,
         );
-        const contextLimit = options?.contextLimit;
+        const resolvedMemory = this.resolveMemoryRuntimeOptions(options, oc);
+        const contextLimit = resolvedMemory.contextLimit;
 
         // Add model attributes to root span if TraceContext exists
         // Input is now set during TraceContext creation in createContext
@@ -1446,7 +1987,9 @@ export class Agent {
         const {
           userId,
           conversationId,
+          memory: _memory,
           context, // Explicitly exclude to prevent collision with AI SDK's future 'context' field
+          requestHeaders: _requestHeaders,
           parentAgentId,
           parentOperationContext,
           hooks,
@@ -1454,10 +1997,19 @@ export class Agent {
           maxSteps: userMaxSteps,
           tools: userTools,
           onFinish: userOnFinish,
+          contextLimit: _contextLimit,
+          semanticMemory: _semanticMemory,
+          conversationPersistence: _conversationPersistence,
+          messageMetadataPersistence: _messageMetadataPersistence,
           output,
           providerOptions,
           ...aiSDKOptions
         } = options || {};
+
+        // Apply agent-level prepareStep as default (per-call overrides)
+        if (this.prepareStep && !aiSDKOptions.prepareStep) {
+          aiSDKOptions.prepareStep = this.prepareStep as AITextCallOptions["prepareStep"];
+        }
 
         const forcedToolChoice = oc.systemContext.get(FORCED_TOOL_CHOICE_CONTEXT_KEY) as
           | ToolChoice<Record<string, unknown>>
@@ -1468,7 +2020,7 @@ export class Agent {
         const guardrailStreamingEnabled = guardrailSet.output.length > 0;
 
         let guardrailPipeline: GuardrailPipeline | null = null;
-        let sanitizedTextPromise!: PromiseLike<string>;
+        let sanitizedTextPromise: Promise<string> | undefined;
         const { result, modelName: effectiveModelName } = await this.executeWithModelFallback({
           oc,
           operation: "streamText",
@@ -1634,23 +2186,43 @@ export class Agent {
                   usage: providerUsage,
                   totalUsage: finalResult.totalUsage,
                 });
+                this.recordRootSpanUsageAndProviderCost(
+                  oc.traceContext,
+                  usageForFinish,
+                  finalResult.providerMetadata,
+                );
                 finalizeLLMSpan(SpanStatusCode.OK, {
                   usage: providerUsage,
                   finishReason: finalResult.finishReason,
+                  providerMetadata: finalResult.providerMetadata,
                 });
 
-                if (!shouldDeferPersist) {
+                if (speculativeInputGuardrail) {
+                  const inputGuardrailDecision = await speculativeInputGuardrail.wait();
+                  if (inputGuardrailDecision.status === "blocked") {
+                    return;
+                  }
+                }
+
+                const usageInfo = convertUsage(usageForFinish);
+                const persistedAssistantMetadata = this.buildPersistedAssistantMessageMetadata({
+                  oc,
+                  usage: usageInfo,
+                  finishReason: finalResult.finishReason ?? null,
+                });
+                this.applyMetadataToLastAssistantMessage({
+                  buffer,
+                  metadata: persistedAssistantMetadata,
+                  responseMessages: latestResponseMessages,
+                });
+
+                if (!shouldDeferPersist && shouldPersistMemory) {
                   await persistQueue.flush(buffer, oc);
                 }
 
                 // History update removed - using OpenTelemetry only
 
                 // Event tracking now handled by OpenTelemetry spans
-
-                // Add usage to span
-                this.setTraceContextUsage(oc.traceContext, usageForFinish);
-
-                const usage = convertUsage(usageForFinish);
                 let finalText: string;
 
                 // Check if we aborted due to subagent bail (early termination)
@@ -1675,7 +2247,7 @@ export class Agent {
                       operation: "streamText",
                       agent: this,
                       metadata: {
-                        usage,
+                        usage: usageInfo,
                         finishReason: "bail" as any,
                         warnings: finalResult.warnings ?? null,
                       },
@@ -1684,7 +2256,7 @@ export class Agent {
                     finalText = bailedResult.response;
                   }
                 } else if (guardrailPipeline) {
-                  finalText = await sanitizedTextPromise;
+                  finalText = await getSanitizedTextPromise();
                 } else if (guardrailSet.output.length > 0) {
                   finalText = await executeOutputGuardrails({
                     output: finalResult.text,
@@ -1693,7 +2265,7 @@ export class Agent {
                     operation: "streamText",
                     agent: this,
                     metadata: {
-                      usage,
+                      usage: usageInfo,
                       finishReason: finalResult.finishReason ?? null,
                       warnings: finalResult.warnings ?? null,
                     },
@@ -1709,7 +2281,7 @@ export class Agent {
 
                 oc.traceContext.setOutput(finalText);
 
-                this.recordStepResults(finalResult.steps, oc);
+                void this.recordStepResults(finalResult.steps, oc);
 
                 // Set finish reason - override to "stop" if bailed (not "error")
                 if (bailedResult) {
@@ -1732,7 +2304,9 @@ export class Agent {
                   agent: this,
                   output: {
                     text: finalText,
-                    usage,
+                    usage: providerUsage,
+                    totalUsage: finalResult.totalUsage,
+                    steps: finalResult.steps,
                     providerResponse: finalResult.response,
                     finishReason: finalResult.finishReason,
                     warnings: finalResult.warnings,
@@ -1747,7 +2321,7 @@ export class Agent {
                   await userOnFinish(guardrailedResult);
                 }
 
-                const tokenInfo = usage ? `${usage.totalTokens} tokens` : "no usage data";
+                const tokenInfo = usageInfo ? `${usageInfo.totalTokens} tokens` : "no usage data";
                 methodLogger.debug(
                   buildAgentLogMessage(
                     this.name,
@@ -1778,6 +2352,7 @@ export class Agent {
                 finalizeLLMSpan(SpanStatusCode.OK, {
                   usage: usageForFinish,
                   finishReason: finalResult.finishReason,
+                  providerMetadata: finalResult.providerMetadata,
                 });
 
                 oc.traceContext.end("completed");
@@ -1788,9 +2363,9 @@ export class Agent {
                   await feedbackDeferred.promise;
                 }
 
-                if (feedbackResolved && feedbackValue) {
-                  scheduleFeedbackPersist(feedbackValue);
-                } else if (shouldDeferPersist) {
+                if (feedbackResolved && feedbackMetadataValue) {
+                  scheduleFeedbackPersist(feedbackMetadataValue);
+                } else if (shouldDeferPersist && shouldPersistMemory) {
                   void persistQueue.flush(buffer, oc).catch((error) => {
                     oc.logger?.debug?.("Failed to persist deferred messages", { error });
                   });
@@ -1806,9 +2381,16 @@ export class Agent {
               },
             });
 
-            const probeResult = await this.probeStreamStart(streamResult.fullStream, attemptState);
+            const originalFullStream = streamResult.fullStream;
+            const probeResult = await this.probeStreamStart(originalFullStream, attemptState);
+            const streamResultForConsumption = this.withProbedFullStream(
+              streamResult,
+              originalFullStream,
+              probeResult.stream,
+            );
+
             if (probeResult.status === "error") {
-              this.discardStream(streamResult.fullStream);
+              this.discardStream(streamResultForConsumption.fullStream);
               const fallbackEligible = this.shouldFallbackOnError(probeResult.error);
               if (!fallbackEligible || isLastModel) {
                 throw probeResult.error;
@@ -1816,7 +2398,7 @@ export class Agent {
               throw probeResult.error;
             }
 
-            return streamResult;
+            return streamResultForConsumption;
           },
         });
 
@@ -1851,6 +2433,27 @@ export class Agent {
             ...(streamOptions ?? {}),
             generateMessageId: () => responseMessageId,
           };
+        };
+        const applyResponseMessageIdToStream = (
+          baseStream: AsyncIterable<VoltAgentTextStreamPart>,
+        ): AsyncIterable<VoltAgentTextStreamPart> => {
+          if (!responseMessageId) {
+            return baseStream;
+          }
+          return (async function* () {
+            for await (const part of baseStream) {
+              if (part.type !== "start" && part.type !== "start-step") {
+                yield part;
+                continue;
+              }
+              const currentMessageId = (part as { messageId?: string }).messageId;
+              if (currentMessageId === responseMessageId) {
+                yield part;
+                continue;
+              }
+              yield { ...part, messageId: responseMessageId };
+            }
+          })();
         };
 
         const createBaseFullStream = (): AsyncIterable<VoltAgentTextStreamPart> => {
@@ -1896,7 +2499,9 @@ export class Agent {
             }
           };
 
-          const parentStream = normalizeFinishUsageStream(wrapWithAbortHandling(result.fullStream));
+          const parentStream = applyResponseMessageIdToStream(
+            normalizeFinishUsageStream(wrapWithAbortHandling(result.fullStream)),
+          );
 
           if (agent.subAgentManager.hasSubAgents()) {
             const createMergedFullStream =
@@ -1943,7 +2548,15 @@ export class Agent {
                 } finally {
                   reader.releaseLock();
                   await parentPromise;
-                  await writer.close();
+                  // writeParentStream() already closes the writer in its own
+                  // finally block. By the time we reach here the stream is
+                  // typically already closed, so guard against the "Invalid
+                  // state: WritableStream is closed" error.
+                  try {
+                    await writer.close();
+                  } catch {
+                    // Already closed – safe to ignore.
+                  }
                 }
               };
 
@@ -1967,31 +2580,41 @@ export class Agent {
           ? createBaseFullStream()
           : undefined;
 
-        if (guardrailStreamingEnabled) {
-          guardrailPipeline = createGuardrailPipeline(
-            baseFullStreamForPipeline as AsyncIterable<VoltAgentTextStreamPart>,
-            result.textStream,
-            guardrailContext,
-          );
-          sanitizedTextPromise = guardrailPipeline.finalizePromise.then(async () => {
-            const sanitized = guardrailPipeline?.runner?.getSanitizedText();
-            if (typeof sanitized === "string" && sanitized.length > 0) {
-              return sanitized;
-            }
-            // Wait for AI SDK text first (stream must complete)
-            const aiSdkText = await result.text;
+        const createSanitizedTextPromise = (): Promise<string> => {
+          if (speculativeInputGuardrail) {
+            return speculativeInputGuardrail.wait().then((decision) => {
+              if (decision.status === "blocked") {
+                return decision.message;
+              }
+              return createSanitizedTextPromiseWithoutInputGate();
+            });
+          }
 
-            // NOW check for bailed result (set during stream processing)
-            const bailedResult = oc.systemContext.get("bailedResult") as
-              | { agentName: string; response: string }
-              | undefined;
-            return bailedResult?.response || aiSdkText;
-          });
-        } else {
+          return createSanitizedTextPromiseWithoutInputGate();
+        };
+
+        const createSanitizedTextPromiseWithoutInputGate = (): Promise<string> => {
+          if (guardrailPipeline) {
+            return guardrailPipeline.finalizePromise.then(async () => {
+              const sanitized = guardrailPipeline?.runner?.getSanitizedText();
+              if (typeof sanitized === "string" && sanitized.length > 0) {
+                return sanitized;
+              }
+              // Wait for AI SDK text first (stream must complete)
+              const aiSdkText = await result.text;
+
+              // NOW check for bailed result (set during stream processing)
+              const bailedResult = oc.systemContext.get("bailedResult") as
+                | { agentName: string; response: string }
+                | undefined;
+              return bailedResult?.response || aiSdkText;
+            });
+          }
+
           // Wrap result.text with a bail check
           // IMPORTANT: Wait for AI SDK text first (stream must complete/abort)
           // This ensures createStepHandler has processed tool results and set bailedResult
-          sanitizedTextPromise = result.text.then((aiSdkText) => {
+          return Promise.resolve(result.text).then((aiSdkText) => {
             // NOW check if bailed (set by createStepHandler during stream processing)
             const bailedResult = oc.systemContext.get("bailedResult") as
               | { agentName: string; response: string }
@@ -2000,29 +2623,79 @@ export class Agent {
             // Return bailed subagent's result instead of supervisor's (if bailed)
             return bailedResult?.response || aiSdkText;
           });
+        };
+
+        const getSanitizedTextPromise = (): Promise<string> => {
+          sanitizedTextPromise ??= createSanitizedTextPromise();
+          return sanitizedTextPromise;
+        };
+
+        if (guardrailStreamingEnabled) {
+          guardrailPipeline = createGuardrailPipeline(
+            baseFullStreamForPipeline as AsyncIterable<VoltAgentTextStreamPart>,
+            result.textStream,
+            guardrailContext,
+          );
+          void guardrailPipeline.finalizePromise.catch(() => {
+            // The guarded streams surface this error to their consumers. Keep the
+            // internal finalizer promise from leaking when text is never requested.
+          });
         }
 
         const getGuardrailAwareFullStream = (): AsyncIterable<VoltAgentTextStreamPart> => {
           if (guardrailPipeline) {
-            return guardrailPipeline.fullStream;
+            return applySpeculativeInputGuardrailToFullStream({
+              baseStream: guardrailPipeline.fullStream,
+              guardrail: speculativeInputGuardrail,
+              responseMessageId: responseMessageId ?? undefined,
+            });
           }
-          return createBaseFullStream();
+          return applySpeculativeInputGuardrailToFullStream({
+            baseStream: createBaseFullStream(),
+            guardrail: speculativeInputGuardrail,
+            responseMessageId: responseMessageId ?? undefined,
+          });
         };
 
         const getGuardrailAwareTextStream = (): AsyncIterableStream<string> => {
           if (guardrailPipeline) {
-            return guardrailPipeline.textStream;
+            return applySpeculativeInputGuardrailToTextStream({
+              baseStream: guardrailPipeline.textStream,
+              guardrail: speculativeInputGuardrail,
+            });
           }
-          return result.textStream;
+          return applySpeculativeInputGuardrailToTextStream({
+            baseStream: result.textStream,
+            guardrail: speculativeInputGuardrail,
+          });
         };
 
         const getGuardrailAwareUIStream = (
           streamOptions?: ToUIMessageStreamOptions,
         ): ToUIMessageStreamReturn => {
           if (!guardrailPipeline) {
-            return result.toUIMessageStream(streamOptions);
+            return applySpeculativeInputGuardrailToUIStream({
+              baseStream: result.toUIMessageStream(streamOptions),
+              guardrail: speculativeInputGuardrail,
+              responseMessageId: responseMessageId ?? undefined,
+            });
           }
-          return guardrailPipeline.createUIStream(streamOptions) as ToUIMessageStreamReturn;
+          return applySpeculativeInputGuardrailToUIStream({
+            baseStream: guardrailPipeline.createUIStream(streamOptions) as ToUIMessageStreamReturn,
+            guardrail: speculativeInputGuardrail,
+            responseMessageId: responseMessageId ?? undefined,
+          });
+        };
+
+        const getGuardrailAwarePartialOutputStream = (): typeof result.partialOutputStream => {
+          const partialOutputStream = result.partialOutputStream;
+          if (!partialOutputStream) {
+            return partialOutputStream;
+          }
+          return applySpeculativeInputGuardrailToPartialOutputStream({
+            baseStream: partialOutputStream,
+            guardrail: speculativeInputGuardrail,
+          }) as typeof result.partialOutputStream;
         };
 
         const createMergedUIStream = (
@@ -2076,11 +2749,11 @@ export class Agent {
               if (feedbackDeferred) {
                 await feedbackDeferred.promise;
               }
-              if (feedbackResolved && feedbackValue) {
+              if (feedbackResolved && feedbackMetadataValue) {
                 controller.enqueue({
                   type: "message-metadata",
                   messageMetadata: {
-                    feedback: feedbackValue,
+                    feedback: feedbackMetadataValue,
                   },
                 } as UIStreamChunk);
               }
@@ -2131,17 +2804,29 @@ export class Agent {
 
         // Create a wrapper that includes context and delegates to the original result
         const resultWithContext: StreamTextResultWithContext = {
-          text: sanitizedTextPromise,
+          get text() {
+            return getSanitizedTextPromise();
+          },
           get textStream() {
             return getGuardrailAwareTextStream();
           },
           get fullStream() {
             return getGuardrailAwareFullStream();
           },
-          usage: result.usage,
-          finishReason: result.finishReason,
+          get usage() {
+            return result.usage;
+          },
+          get totalUsage() {
+            return result.totalUsage;
+          },
+          get steps() {
+            return result.steps;
+          },
+          get finishReason() {
+            return result.finishReason;
+          },
           get partialOutputStream() {
-            return result.partialOutputStream;
+            return getGuardrailAwarePartialOutputStream();
           },
           toUIMessageStream: toUIMessageStreamSanitized as typeof result.toUIMessageStream,
           toUIMessageStreamResponse:
@@ -2188,10 +2873,13 @@ export class Agent {
    * Generate structured object
    * @deprecated — Use generateText with an output setting instead.
    */
-  async generateObject<T extends z.ZodType>(
+  async generateObject<
+    T extends z.ZodType,
+    TProviderOptions extends ProviderOptions = ProviderOptions,
+  >(
     input: string | UIMessage[] | BaseMessage[],
     schema: T,
-    options?: GenerateObjectOptions,
+    options?: GenerateObjectOptions<TProviderOptions>,
   ): Promise<GenerateObjectResultWithContext<z.infer<T>>> {
     const startTime = Date.now();
     const oc = this.createOperationContext(input, options);
@@ -2284,13 +2972,19 @@ export class Agent {
             const {
               userId,
               conversationId,
+              memory: _memory,
               context, // Explicitly exclude to prevent collision with AI SDK's future 'context' field
+              requestHeaders: _requestHeaders,
               parentAgentId,
               parentOperationContext,
               hooks,
               feedback: _feedback,
               maxSteps: userMaxSteps,
               tools: userTools,
+              contextLimit: _contextLimit,
+              semanticMemory: _semanticMemory,
+              conversationPersistence: _conversationPersistence,
+              messageMetadataPersistence: _messageMetadataPersistence,
               output: _output,
               providerOptions,
               ...aiSDKOptions
@@ -2333,6 +3027,11 @@ export class Agent {
               usage: providerUsage,
               totalUsage: (result as { totalUsage?: LanguageModelUsage }).totalUsage,
             });
+            this.recordRootSpanUsageAndProviderCost(
+              oc.traceContext,
+              usageForFinish,
+              (result as { providerMetadata?: unknown }).providerMetadata,
+            );
             const usageInfo = convertUsage(usageForFinish);
             const middlewareObject = await runOutputMiddlewares<z.infer<T>>(
               result.object,
@@ -2361,18 +3060,25 @@ export class Agent {
             });
 
             // Save the object response to memory
-            if (oc.userId && oc.conversationId) {
+            if (this.shouldPersistMemoryForContext(oc) && oc.userId && oc.conversationId) {
               // Create UIMessage from the object response
-              const message: UIMessage = {
-                id: randomUUID(),
-                role: "assistant",
-                parts: [
-                  {
-                    type: "text",
-                    text: safeStringify(finalObject),
-                  },
-                ],
-              };
+              const message: UIMessage = this.applyMetadataToMessage(
+                {
+                  id: randomUUID(),
+                  role: "assistant",
+                  parts: [
+                    {
+                      type: "text",
+                      text: safeStringify(finalObject),
+                    },
+                  ],
+                },
+                this.buildPersistedAssistantMessageMetadata({
+                  oc,
+                  usage: usageInfo,
+                  finishReason: result.finishReason ?? null,
+                }),
+              );
 
               // Save the message to memory
               await this.memoryManager.saveMessage(oc, message, oc.userId, oc.conversationId);
@@ -2392,8 +3098,6 @@ export class Agent {
 
             // Event tracking now handled by OpenTelemetry spans
 
-            // Add usage to span
-            this.setTraceContextUsage(oc.traceContext, usageForFinish);
             oc.traceContext.setOutput(finalObject);
 
             // Set output in operation context
@@ -2418,7 +3122,9 @@ export class Agent {
               agent: this,
               output: {
                 object: finalObject,
-                usage: usageInfo,
+                usage: providerUsage,
+                totalUsage: (result as { totalUsage?: LanguageModelUsage }).totalUsage,
+                steps: (result as { steps?: ReadonlyArray<StepResult<ToolSet>> }).steps,
                 providerResponse: (result as any).response,
                 finishReason: result.finishReason,
                 warnings: result.warnings,
@@ -2509,10 +3215,13 @@ export class Agent {
    * Stream structured object
    * @deprecated — Use streamText with an output setting instead.
    */
-  async streamObject<T extends z.ZodType>(
+  async streamObject<
+    T extends z.ZodType,
+    TProviderOptions extends ProviderOptions = ProviderOptions,
+  >(
     input: string | UIMessage[] | BaseMessage[],
     schema: T,
-    options?: StreamObjectOptions,
+    options?: StreamObjectOptions<TProviderOptions>,
   ): Promise<StreamObjectResultWithContext<z.infer<T>>> {
     const startTime = Date.now();
     const oc = this.createOperationContext(input, options);
@@ -2639,7 +3348,9 @@ export class Agent {
         const {
           userId,
           conversationId,
+          memory: _memory,
           context, // Explicitly exclude to prevent collision with AI SDK's future 'context' field
+          requestHeaders: _requestHeaders,
           parentAgentId,
           parentOperationContext,
           hooks,
@@ -2647,6 +3358,10 @@ export class Agent {
           maxSteps: userMaxSteps,
           tools: userTools,
           onFinish: userOnFinish,
+          contextLimit: _contextLimit,
+          semanticMemory: _semanticMemory,
+          conversationPersistence: _conversationPersistence,
+          messageMetadataPersistence: _messageMetadataPersistence,
           output: _output,
           providerOptions,
           ...aiSDKOptions
@@ -2778,6 +3493,11 @@ export class Agent {
                     usage: providerUsage,
                     totalUsage: (finalResult as { totalUsage?: LanguageModelUsage }).totalUsage,
                   });
+                  this.recordRootSpanUsageAndProviderCost(
+                    oc.traceContext,
+                    usageForFinish,
+                    finalResult.providerMetadata,
+                  );
                   const usageInfo = convertUsage(usageForFinish);
                   let finalObject = finalResult.object as z.infer<T>;
                   if (guardrailSet.output.length > 0) {
@@ -2796,17 +3516,24 @@ export class Agent {
                     resolveGuardrailObject?.(finalObject);
                   }
 
-                  if (oc.userId && oc.conversationId) {
-                    const message: UIMessage = {
-                      id: randomUUID(),
-                      role: "assistant",
-                      parts: [
-                        {
-                          type: "text",
-                          text: safeStringify(finalObject),
-                        },
-                      ],
-                    };
+                  if (this.shouldPersistMemoryForContext(oc) && oc.userId && oc.conversationId) {
+                    const message: UIMessage = this.applyMetadataToMessage(
+                      {
+                        id: randomUUID(),
+                        role: "assistant",
+                        parts: [
+                          {
+                            type: "text",
+                            text: safeStringify(finalObject),
+                          },
+                        ],
+                      },
+                      this.buildPersistedAssistantMessageMetadata({
+                        oc,
+                        usage: usageInfo,
+                        finishReason: finalResult.finishReason ?? null,
+                      }),
+                    );
 
                     await this.memoryManager.saveMessage(oc, message, oc.userId, oc.conversationId);
 
@@ -2820,8 +3547,6 @@ export class Agent {
                     this.addStepToHistory(step, oc);
                   }
 
-                  // Add usage to span
-                  this.setTraceContextUsage(oc.traceContext, usageForFinish);
                   oc.traceContext.setOutput(finalObject);
 
                   // Set output in operation context
@@ -2832,7 +3557,9 @@ export class Agent {
                     agent: this,
                     output: {
                       object: finalObject,
-                      usage: usageInfo,
+                      usage: providerUsage,
+                      totalUsage: (finalResult as { totalUsage?: LanguageModelUsage }).totalUsage,
+                      steps: (finalResult as { steps?: ReadonlyArray<StepResult<ToolSet>> }).steps,
                       providerResponse: finalResult.response,
                       finishReason: finalResult.finishReason,
                       warnings: finalResult.warnings,
@@ -2896,9 +3623,16 @@ export class Agent {
               },
             });
 
-            const probeResult = await this.probeStreamStart(streamResult.fullStream, attemptState);
+            const originalFullStream = streamResult.fullStream;
+            const probeResult = await this.probeStreamStart(originalFullStream, attemptState);
+            const streamResultForConsumption = this.withProbedFullStream(
+              streamResult,
+              originalFullStream,
+              probeResult.stream,
+            );
+
             if (probeResult.status === "error") {
-              this.discardStream(streamResult.fullStream);
+              this.discardStream(streamResultForConsumption.fullStream);
               const fallbackEligible = this.shouldFallbackOnError(probeResult.error);
               if (!fallbackEligible || isLastModel) {
                 throw probeResult.error;
@@ -2906,7 +3640,7 @@ export class Agent {
               throw probeResult.error;
             }
 
-            return streamResult;
+            return streamResultForConsumption;
           },
         });
 
@@ -3066,9 +3800,16 @@ export class Agent {
     tools: Record<string, any>;
     maxSteps: number;
   }> {
+    const dynamicToolList = (await this.resolveValue(this.dynamicTools, oc)) || [];
+
+    // Merge agent tools with option tools
+    const optionToolsArray = options?.tools || [];
+    const adHocTools = [...dynamicToolList, ...optionToolsArray];
+    const runtimeToolkits = this.extractToolkits(adHocTools);
+
     // Prepare messages (system + memory + input) as UIMessages
     const buffer = this.getConversationBuffer(oc);
-    const uiMessages = await this.prepareMessages(input, oc, options, buffer);
+    const uiMessages = await this.prepareMessages(input, oc, options, buffer, runtimeToolkits);
 
     // Convert UIMessages to ModelMessages for the LLM
     const hooks = this.getMergedHooks(options);
@@ -3086,15 +3827,12 @@ export class Agent {
       }
     }
 
+    messages = stripDanglingOpenAIReasoningFromModelMessages(messages);
+
     // Calculate maxSteps (use provided option or calculate based on subagents)
     const maxSteps = options?.maxSteps ?? this.calculateMaxSteps();
 
     const modelName = this.getModelName();
-    const dynamicToolList = (await this.resolveValue(this.dynamicTools, oc)) || [];
-
-    // Merge agent tools with option tools
-    const optionToolsArray = options?.tools || [];
-    const adHocTools = [...dynamicToolList, ...optionToolsArray];
 
     // Prepare tools with execution context
     const tools = await this.prepareTools(adHocTools, oc, maxSteps, options);
@@ -3125,10 +3863,286 @@ export class Agent {
     };
   }
 
+  private async ensureStructuredOutputGenerated<
+    TOOLS extends ToolSet,
+    OUTPUT extends OutputSpec,
+  >(params: {
+    result: GenerateTextResult<TOOLS, OUTPUT>;
+    output: OUTPUT | undefined;
+    tools: Record<string, any>;
+    maxSteps: number;
+  }): Promise<void> {
+    const { result, output, tools, maxSteps } = params;
+    if (!output) {
+      return;
+    }
+
+    try {
+      void result.output;
+    } catch (error) {
+      const isNoOutputGeneratedError =
+        error instanceof NoOutputGeneratedError ||
+        (error instanceof Error && error.name === "AI_NoOutputGeneratedError");
+
+      if (!isNoOutputGeneratedError) {
+        throw error;
+      }
+
+      const { toolCalls } = this.collectToolDataFromResult(result);
+      const configuredToolCount = Object.keys(tools ?? {}).length;
+      const stepCount = result.steps?.length ?? 0;
+      const finishReason = result.finishReason ?? "unknown";
+      const reachedMaxSteps = stepCount >= maxSteps;
+      const providerMetadata = (result as { providerMetadata?: unknown }).providerMetadata;
+      const providerUsage = result.usage ? await Promise.resolve(result.usage) : undefined;
+      const usageForFinish = resolveFinishUsage({
+        providerMetadata,
+        usage: providerUsage,
+        totalUsage: (result as { totalUsage?: LanguageModelUsage }).totalUsage,
+      });
+
+      const guidance =
+        configuredToolCount > 0 || toolCalls.length > 0
+          ? "When tools are enabled, ensure the model emits a final non-tool response that matches the output schema, or split this into two calls (tools first, schema formatting second)."
+          : "Ensure the model emits a final response that matches the requested output schema.";
+
+      const maxStepHint = reachedMaxSteps
+        ? ` Generation stopped after ${stepCount} steps (maxSteps=${maxSteps}).`
+        : "";
+
+      throw createVoltAgentError(
+        `Structured output was requested but no final output was generated (finishReason: ${finishReason}). ${guidance}${maxStepHint}`,
+        {
+          stage: "response_parsing",
+          code: "STRUCTURED_OUTPUT_NOT_GENERATED",
+          originalError: error,
+          metadata: {
+            finishReason,
+            stepCount,
+            maxSteps,
+            configuredToolCount,
+            toolCallCount: toolCalls.length,
+            usage: usageForFinish ? JSON.parse(safeStringify(usageForFinish)) : undefined,
+            providerMetadata:
+              providerMetadata !== undefined
+                ? JSON.parse(safeStringify(providerMetadata))
+                : undefined,
+          },
+        },
+      );
+    }
+  }
+
   /**
    * Create execution context
    */
   // createContext removed; use createOperationContext directly
+
+  private normalizeConversationPersistenceOptions(
+    options?: AgentConversationPersistenceOptions,
+  ): ResolvedConversationPersistenceOptions {
+    const mode = options?.mode ?? DEFAULT_CONVERSATION_PERSISTENCE_OPTIONS.mode;
+    const debounceMs =
+      typeof options?.debounceMs === "number" &&
+      Number.isFinite(options.debounceMs) &&
+      options.debounceMs >= 0
+        ? options.debounceMs
+        : DEFAULT_CONVERSATION_PERSISTENCE_OPTIONS.debounceMs;
+
+    return {
+      mode,
+      debounceMs,
+      flushOnToolResult:
+        options?.flushOnToolResult ?? DEFAULT_CONVERSATION_PERSISTENCE_OPTIONS.flushOnToolResult,
+    };
+  }
+
+  private normalizeMessageMetadataPersistenceOptions(
+    options?: AgentMessageMetadataPersistenceConfig | AgentMessageMetadataPersistenceOptions,
+    defaults: ResolvedMessageMetadataPersistenceOptions = DEFAULT_MESSAGE_METADATA_PERSISTENCE_OPTIONS,
+  ): ResolvedMessageMetadataPersistenceOptions {
+    if (options === true) {
+      return {
+        usage: true,
+        finishReason: true,
+      };
+    }
+
+    if (options === false) {
+      return {
+        usage: false,
+        finishReason: false,
+      };
+    }
+
+    return {
+      usage: options?.usage ?? defaults.usage,
+      finishReason: options?.finishReason ?? defaults.finishReason,
+    };
+  }
+
+  private resolveConversationPersistenceOptions(
+    options?: BaseGenerationOptions,
+  ): ResolvedConversationPersistenceOptions {
+    const resolvedMemory = this.resolveMemoryRuntimeOptions(options);
+    if (!resolvedMemory.conversationPersistence) {
+      return { ...this.conversationPersistence };
+    }
+
+    const conversationPersistence = resolvedMemory.conversationPersistence;
+    return this.normalizeConversationPersistenceOptions({
+      mode: conversationPersistence.mode ?? this.conversationPersistence.mode,
+      debounceMs: conversationPersistence.debounceMs ?? this.conversationPersistence.debounceMs,
+      flushOnToolResult:
+        conversationPersistence.flushOnToolResult ?? this.conversationPersistence.flushOnToolResult,
+    });
+  }
+
+  private resolveMemoryRuntimeOptions(
+    options?: BaseGenerationOptions,
+    operationContext?: OperationContext,
+  ): CommonResolvedRuntimeMemoryOptions {
+    const memory = options?.memory;
+    const memoryOptions = memory?.options;
+    const contextResolvedMemory = operationContext?.resolvedMemory;
+    const parentResolvedMemory = options?.parentOperationContext?.resolvedMemory;
+    const parentUserId = parentResolvedMemory?.userId ?? options?.parentOperationContext?.userId;
+    const parentConversationId =
+      parentResolvedMemory?.conversationId ?? options?.parentOperationContext?.conversationId;
+
+    return {
+      userId: firstNonBlank(
+        contextResolvedMemory?.userId,
+        operationContext?.userId,
+        memory?.userId,
+        options?.userId,
+        parentUserId,
+      ),
+      conversationId: firstNonBlank(
+        contextResolvedMemory?.conversationId,
+        operationContext?.conversationId,
+        memory?.conversationId,
+        options?.conversationId,
+        parentConversationId,
+      ),
+      contextLimit:
+        contextResolvedMemory?.contextLimit ??
+        memoryOptions?.contextLimit ??
+        options?.contextLimit ??
+        parentResolvedMemory?.contextLimit,
+      semanticMemory:
+        contextResolvedMemory?.semanticMemory ??
+        memoryOptions?.semanticMemory ??
+        options?.semanticMemory ??
+        parentResolvedMemory?.semanticMemory,
+      conversationPersistence:
+        contextResolvedMemory?.conversationPersistence ??
+        memoryOptions?.conversationPersistence ??
+        options?.conversationPersistence ??
+        parentResolvedMemory?.conversationPersistence,
+      messageMetadataPersistence:
+        contextResolvedMemory?.messageMetadataPersistence ??
+        this.normalizeMessageMetadataPersistenceOptions(
+          memoryOptions?.messageMetadataPersistence ??
+            options?.messageMetadataPersistence ??
+            parentResolvedMemory?.messageMetadataPersistence,
+          this.messageMetadataPersistence,
+        ),
+      readOnly: firstDefined(
+        contextResolvedMemory?.readOnly,
+        memoryOptions?.readOnly,
+        parentResolvedMemory?.readOnly,
+      ),
+    };
+  }
+
+  private getConversationPersistenceOptionsForContext(
+    oc: OperationContext,
+  ): ResolvedConversationPersistenceOptions {
+    const fromContext = oc.systemContext.get(CONVERSATION_PERSISTENCE_OPTIONS_KEY) as
+      | ResolvedConversationPersistenceOptions
+      | undefined;
+
+    if (fromContext) {
+      return fromContext;
+    }
+
+    const resolved = { ...this.conversationPersistence };
+    oc.systemContext.set(CONVERSATION_PERSISTENCE_OPTIONS_KEY, resolved);
+    return resolved;
+  }
+
+  private getMessageMetadataPersistenceOptionsForContext(
+    oc: OperationContext,
+  ): ResolvedMessageMetadataPersistenceOptions {
+    return this.normalizeMessageMetadataPersistenceOptions(
+      oc.resolvedMemory?.messageMetadataPersistence,
+      this.messageMetadataPersistence,
+    );
+  }
+
+  private buildPersistedAssistantMessageMetadata(params: {
+    oc: OperationContext;
+    usage?: UsageInfo;
+    finishReason?: string | null;
+  }): Record<string, unknown> | undefined {
+    const persistence = this.getMessageMetadataPersistenceOptionsForContext(params.oc);
+    const metadata: Record<string, unknown> = {};
+
+    if (persistence.usage && params.usage) {
+      metadata.usage = params.usage;
+    }
+
+    if (persistence.finishReason) {
+      metadata.finishReason = params.finishReason ?? null;
+    }
+
+    return Object.keys(metadata).length > 0 ? metadata : undefined;
+  }
+
+  private applyMetadataToLastAssistantMessage(params: {
+    buffer: ConversationBuffer;
+    metadata?: Record<string, unknown>;
+    responseMessages?: ModelMessage[];
+  }): boolean {
+    const { buffer, metadata, responseMessages } = params;
+    if (!metadata || Object.keys(metadata).length === 0) {
+      return false;
+    }
+
+    const metadataApplied = buffer.addMetadataToLastAssistantMessage(metadata, {
+      requirePending: true,
+    });
+    if (metadataApplied) {
+      return true;
+    }
+
+    if (responseMessages?.length) {
+      buffer.addModelMessages(responseMessages, "response");
+      return buffer.addMetadataToLastAssistantMessage(metadata, {
+        requirePending: true,
+      });
+    }
+
+    return false;
+  }
+
+  private applyMetadataToMessage(
+    message: UIMessage,
+    metadata?: Record<string, unknown>,
+  ): UIMessage {
+    if (!metadata || Object.keys(metadata).length === 0) {
+      return message;
+    }
+
+    return {
+      ...message,
+      metadata: {
+        ...((message.metadata as Record<string, unknown> | undefined) ?? {}),
+        ...metadata,
+      },
+    };
+  }
 
   /**
    * Create only the OperationContext (sync)
@@ -3140,6 +4154,7 @@ export class Agent {
   ): OperationContext {
     const operationId = randomUUID();
     const startTimeDate = new Date();
+    const resolvedMemory = this.resolveMemoryRuntimeOptions(options);
 
     // Prefer reusing an existing context instance to preserve reference across calls/subagents
     const runtimeContext = toContextMap(options?.context);
@@ -3188,8 +4203,8 @@ export class Agent {
 
     const logger = this.getContextualLogger(options?.parentAgentId).child({
       operationId,
-      userId: options?.userId,
-      conversationId: options?.conversationId,
+      userId: resolvedMemory.userId,
+      conversationId: resolvedMemory.conversationId,
       executionId: operationId,
     });
 
@@ -3197,8 +4212,8 @@ export class Agent {
     const traceContext = new AgentTraceContext(observability, this.name, {
       agentId: this.id,
       agentName: this.name,
-      userId: options?.userId,
-      conversationId: options?.conversationId,
+      userId: resolvedMemory.userId,
+      conversationId: resolvedMemory.conversationId,
       operationId,
       parentSpan: options?.parentSpan,
       inheritParentSpan: options?.inheritParentSpan ?? this.inheritParentSpan,
@@ -3221,11 +4236,16 @@ export class Agent {
       });
     }
 
+    const conversationPersistence = this.resolveConversationPersistenceOptions(options);
     const systemContext = new Map<string | symbol, unknown>();
     systemContext.set(BUFFER_CONTEXT_KEY, new ConversationBuffer(undefined, logger));
+    systemContext.set(CONVERSATION_PERSISTENCE_OPTIONS_KEY, conversationPersistence);
     systemContext.set(
       QUEUE_CONTEXT_KEY,
-      new MemoryPersistQueue(this.memoryManager, { debounceMs: 200, logger }),
+      new MemoryPersistQueue(this.memoryManager, {
+        debounceMs: conversationPersistence.debounceMs,
+        logger,
+      }),
     );
     systemContext.set(AGENT_METADATA_CONTEXT_KEY, {
       agentId: this.id,
@@ -3238,13 +4258,16 @@ export class Agent {
     return {
       operationId,
       context,
+      requestHeaders: options?.requestHeaders ?? options?.parentOperationContext?.requestHeaders,
       systemContext,
       isActive: true,
       logger,
       conversationSteps: options?.parentOperationContext?.conversationSteps || [],
       abortController,
-      userId: options?.userId,
-      conversationId: options?.conversationId,
+      userId: resolvedMemory.userId,
+      conversationId: resolvedMemory.conversationId,
+      resolvedMemory: { ...resolvedMemory },
+      workspace: this.workspace,
       parentAgentId: options?.parentAgentId,
       traceContext,
       startTime: startTimeDate,
@@ -3255,15 +4278,20 @@ export class Agent {
   }
 
   private resetOperationAttemptState(oc: OperationContext): void {
+    const conversationPersistence = this.getConversationPersistenceOptionsForContext(oc);
     oc.systemContext.set(BUFFER_CONTEXT_KEY, new ConversationBuffer(undefined, oc.logger));
     oc.systemContext.set(
       QUEUE_CONTEXT_KEY,
-      new MemoryPersistQueue(this.memoryManager, { debounceMs: 200, logger: oc.logger }),
+      new MemoryPersistQueue(this.memoryManager, {
+        debounceMs: conversationPersistence.debounceMs,
+        logger: oc.logger,
+      }),
     );
     oc.systemContext.delete(STEP_PERSIST_COUNT_KEY);
     oc.systemContext.delete("conversationSteps");
     oc.systemContext.delete("bailedResult");
     oc.systemContext.delete(STREAM_RESPONSE_MESSAGE_ID_KEY);
+    oc.systemContext.delete(STEP_RESPONSE_MESSAGE_FINGERPRINTS_KEY);
     oc.conversationSteps = [];
     oc.output = undefined;
   }
@@ -3280,22 +4308,29 @@ export class Agent {
   private getMemoryPersistQueue(oc: OperationContext): MemoryPersistQueue {
     let queue = oc.systemContext.get(QUEUE_CONTEXT_KEY) as MemoryPersistQueue | undefined;
     if (!queue) {
-      queue = new MemoryPersistQueue(this.memoryManager, { logger: oc.logger });
+      const conversationPersistence = this.getConversationPersistenceOptionsForContext(oc);
+      queue = new MemoryPersistQueue(this.memoryManager, {
+        debounceMs: conversationPersistence.debounceMs,
+        logger: oc.logger,
+      });
       oc.systemContext.set(QUEUE_CONTEXT_KEY, queue);
     }
     return queue;
+  }
+
+  private isReadOnlyMemoryForContext(oc: OperationContext): boolean {
+    return oc.resolvedMemory?.readOnly === true;
+  }
+
+  private shouldPersistMemoryForContext(oc: OperationContext): boolean {
+    return !this.isReadOnlyMemoryForContext(oc);
   }
 
   private async ensureStreamingResponseMessageId(
     oc: OperationContext,
     buffer: ConversationBuffer,
   ): Promise<string | null> {
-    const existing = oc.systemContext.get(STREAM_RESPONSE_MESSAGE_ID_KEY);
-    if (typeof existing === "string" && existing.trim().length > 0) {
-      return existing;
-    }
-
-    const messageId = generateId();
+    const messageId = this.getOrCreateStepResponseMessageId(oc);
     const placeholder: UIMessage = {
       id: messageId,
       role: "assistant",
@@ -3303,11 +4338,76 @@ export class Agent {
     };
 
     buffer.ingestUIMessages([placeholder], false);
+    return messageId;
+  }
+
+  private getOrCreateStepResponseMessageId(oc: OperationContext): string {
+    const existing = oc.systemContext.get(STREAM_RESPONSE_MESSAGE_ID_KEY);
+    if (typeof existing === "string" && existing.trim().length > 0) {
+      return existing;
+    }
+
+    const messageId = generateId();
     oc.systemContext.set(STREAM_RESPONSE_MESSAGE_ID_KEY, messageId);
     return messageId;
   }
 
+  private getStepResponseMessageFingerprints(oc: OperationContext): Set<string> {
+    const existing = oc.systemContext.get(STEP_RESPONSE_MESSAGE_FINGERPRINTS_KEY);
+    if (existing instanceof Set) {
+      return existing as Set<string>;
+    }
+
+    const fingerprints = new Set<string>();
+    oc.systemContext.set(STEP_RESPONSE_MESSAGE_FINGERPRINTS_KEY, fingerprints);
+    return fingerprints;
+  }
+
+  private normalizeStepResponseMessages(
+    oc: OperationContext,
+    responseMessages: ModelMessage[] | undefined,
+  ): ModelMessage[] | undefined {
+    if (!responseMessages?.length) {
+      return undefined;
+    }
+
+    const fallbackAssistantMessageId = this.getOrCreateStepResponseMessageId(oc);
+    const fingerprints = this.getStepResponseMessageFingerprints(oc);
+    const normalized: ModelMessage[] = [];
+
+    for (const responseMessage of responseMessages) {
+      const normalizedMessage =
+        responseMessage.role === "assistant"
+          ? ({ ...responseMessage, id: fallbackAssistantMessageId } as ModelMessage)
+          : responseMessage;
+
+      const fingerprintMessageId =
+        normalizedMessage.role === "assistant"
+          ? fallbackAssistantMessageId
+          : ((normalizedMessage as { id?: unknown }).id ?? null);
+
+      const fingerprint = safeStringify({
+        role: normalizedMessage.role,
+        id: fingerprintMessageId,
+        content: normalizedMessage.content,
+      });
+
+      if (fingerprints.has(fingerprint)) {
+        continue;
+      }
+
+      fingerprints.add(fingerprint);
+      normalized.push(normalizedMessage);
+    }
+
+    return normalized.length > 0 ? normalized : undefined;
+  }
+
   private async flushPendingMessagesOnError(oc: OperationContext): Promise<void> {
+    if (!this.shouldPersistMemoryForContext(oc)) {
+      return;
+    }
+
     const buffer = this.getConversationBuffer(oc);
     const queue = this.getMemoryPersistQueue(oc);
 
@@ -3388,7 +4488,16 @@ export class Agent {
     },
   ): Span {
     const { label, ...spanParams } = params;
-    const attributes = this.buildLLMSpanAttributes(spanParams);
+    const promptContextUsageEstimate = estimatePromptContextUsage({
+      messages: params.messages,
+      tools: params.tools,
+    });
+    const attributes = {
+      ...this.buildLLMSpanAttributes(spanParams),
+      ...(promptContextUsageEstimate
+        ? promptContextUsageEstimateToAttributes(promptContextUsageEstimate)
+        : {}),
+    };
     const span = oc.traceContext.createChildSpan(`llm:${params.operation}`, "llm", {
       kind: SpanKind.CLIENT,
       label,
@@ -3405,6 +4514,7 @@ export class Agent {
         message?: string;
         usage?: LanguageModelUsage | UsageInfo | null;
         finishReason?: FinishReason | string | null;
+        providerMetadata?: unknown;
       },
     ) => {
       if (ended) {
@@ -3412,6 +4522,9 @@ export class Agent {
       }
       if (details?.usage) {
         this.recordLLMUsage(span, details.usage);
+      }
+      if (details?.providerMetadata !== undefined) {
+        this.recordProviderCost(span, details.providerMetadata);
       }
       if (details?.finishReason) {
         span.setAttribute("llm.finish_reason", String(details.finishReason));
@@ -3523,7 +4636,8 @@ export class Agent {
       return;
     }
 
-    const { promptTokens, completionTokens, totalTokens } = normalizedUsage;
+    const { promptTokens, completionTokens, totalTokens, cachedInputTokens, reasoningTokens } =
+      normalizedUsage;
 
     if (promptTokens !== undefined) {
       span.setAttribute("llm.usage.prompt_tokens", promptTokens);
@@ -3533,6 +4647,44 @@ export class Agent {
     }
     if (totalTokens !== undefined) {
       span.setAttribute("llm.usage.total_tokens", totalTokens);
+    }
+    if (cachedInputTokens !== undefined && cachedInputTokens > 0) {
+      span.setAttribute("llm.usage.cached_tokens", cachedInputTokens);
+    }
+    if (reasoningTokens !== undefined && reasoningTokens > 0) {
+      span.setAttribute("llm.usage.reasoning_tokens", reasoningTokens);
+    }
+  }
+
+  private recordProviderCost(span: Span, providerMetadata?: unknown): void {
+    const openRouterUsageCost = extractOpenRouterUsageCost(providerMetadata);
+    if (!openRouterUsageCost) {
+      return;
+    }
+
+    if (openRouterUsageCost.cost !== undefined) {
+      span.setAttribute("usage.cost", openRouterUsageCost.cost);
+    }
+    if (openRouterUsageCost.isByok !== undefined) {
+      span.setAttribute("usage.is_byok", openRouterUsageCost.isByok);
+    }
+    if (openRouterUsageCost.upstreamInferenceCost !== undefined) {
+      span.setAttribute(
+        "usage.cost_details.upstream_inference_cost",
+        openRouterUsageCost.upstreamInferenceCost,
+      );
+    }
+    if (openRouterUsageCost.upstreamInferenceInputCost !== undefined) {
+      span.setAttribute(
+        "usage.cost_details.upstream_inference_input_cost",
+        openRouterUsageCost.upstreamInferenceInputCost,
+      );
+    }
+    if (openRouterUsageCost.upstreamInferenceOutputCost !== undefined) {
+      span.setAttribute(
+        "usage.cost_details.upstream_inference_output_cost",
+        openRouterUsageCost.upstreamInferenceOutputCost,
+      );
     }
   }
 
@@ -3742,6 +4894,12 @@ export class Agent {
       typeof normalized.maxLength === "number" && Number.isFinite(normalized.maxLength)
         ? Math.max(1, normalized.maxLength)
         : DEFAULT_CONVERSATION_TITLE_MAX_CHARS;
+    const temperature =
+      normalized.temperature === null
+        ? undefined
+        : typeof normalized.temperature === "number" && Number.isFinite(normalized.temperature)
+          ? normalized.temperature
+          : 0;
 
     const modelOverride = normalized.model;
 
@@ -3772,7 +4930,7 @@ export class Agent {
           isStreaming: false,
           messages,
           callOptions: {
-            temperature: 0,
+            ...(temperature !== undefined ? { temperature } : {}),
             maxOutputTokens,
           },
           label: "Generate Conversation Title",
@@ -3785,20 +4943,37 @@ export class Agent {
             generateText({
               model: resolvedModel,
               messages,
-              temperature: 0,
+              ...(temperature !== undefined ? { temperature } : {}),
               maxOutputTokens,
               abortSignal: context.abortController.signal,
             }),
           );
 
+          const temperatureWarning = result.warnings?.find(isTemperatureWarning);
+          if (temperatureWarning) {
+            context.logger.warn(
+              "[Memory] Conversation title generation model does not support temperature",
+              {
+                warning: safeStringify(temperatureWarning),
+                hint: "Set generateTitle.temperature to null to omit temperature for title generation.",
+              },
+            );
+          }
+
           const resolvedUsage = result.usage ? await Promise.resolve(result.usage) : undefined;
           const title = sanitizeConversationTitle(result.text ?? "", maxLength);
           if (title) {
             llmSpan.setAttribute("output", title);
+          } else {
+            context.logger.warn("[Memory] Conversation title generation returned an empty title", {
+              text: result.text ?? "",
+              finishReason: result.finishReason,
+            });
           }
           finalizeLLMSpan(SpanStatusCode.OK, {
             usage: resolvedUsage,
             finishReason: result.finishReason,
+            providerMetadata: (result as { providerMetadata?: unknown }).providerMetadata,
           });
 
           return title || null;
@@ -3807,7 +4982,11 @@ export class Agent {
           throw error;
         }
       } catch (error) {
-        context.logger.debug("[Memory] Failed to generate conversation title", {
+        context.logger.warn("[Memory] Failed to generate conversation title", {
+          message: error instanceof Error ? error.message : undefined,
+          hint: "If your title generation model does not support temperature, set generateTitle.temperature to null.",
+        });
+        context.logger.debug("[Memory] Full error for title generation", {
           error: safeStringify(error),
         });
         return null;
@@ -3824,12 +5003,174 @@ export class Agent {
     oc: OperationContext,
     options: BaseGenerationOptions | undefined,
     buffer: ConversationBuffer,
+    runtimeToolkits: Toolkit[] = [],
   ): Promise<UIMessage[]> {
     const resolvedInput = await this.validateIncomingUIMessages(input, oc);
     const messages: UIMessage[] = [];
+    const resolvedMemory = this.resolveMemoryRuntimeOptions(options, oc);
+    const canIUseMemory = Boolean(resolvedMemory.userId);
+    const shouldPersistMemory = resolvedMemory.readOnly !== true;
+    const speculativeInputGuardrail = this.getSpeculativeInputGuardrail(oc);
+    const shouldPersistInputImmediately =
+      shouldPersistMemory && (!speculativeInputGuardrail || speculativeInputGuardrail.hasPassed());
+    const memoryContextMessages: UIMessage[] = [];
+
+    // Load memory context if available (already returns UIMessages)
+    if (canIUseMemory) {
+      // Check if we should use semantic search
+      // Default to true if vector support is available
+      const useSemanticSearch =
+        resolvedMemory.semanticMemory?.enabled ?? this.hasSemanticSearchSupport();
+
+      // Extract user query for semantic search if enabled
+      const currentQuery = useSemanticSearch ? this.extractUserQuery(resolvedInput) : undefined;
+
+      // Prepare memory read parameters
+      const semanticLimit = resolvedMemory.semanticMemory?.semanticLimit ?? 5;
+      const semanticThreshold = resolvedMemory.semanticMemory?.semanticThreshold ?? 0.7;
+      const mergeStrategy = resolvedMemory.semanticMemory?.mergeStrategy ?? "append";
+      const isSemanticSearch = useSemanticSearch && currentQuery;
+
+      const traceContext = oc.traceContext;
+
+      if (traceContext) {
+        // Create unified memory read span
+
+        const spanInput = {
+          query: isSemanticSearch ? currentQuery : resolvedInput,
+          userId: resolvedMemory.userId,
+          conversationId: resolvedMemory.conversationId,
+        };
+        const memoryReadSpan = traceContext.createChildSpan("memory.read", "memory", {
+          label: isSemanticSearch ? "Semantic Memory Read" : "Memory Context Read",
+          attributes: {
+            "memory.operation": "read",
+            "memory.semantic": isSemanticSearch,
+            input: safeStringify(spanInput),
+            ...(isSemanticSearch && {
+              "memory.semantic.limit": semanticLimit,
+              "memory.semantic.threshold": semanticThreshold,
+              "memory.semantic.merge_strategy": mergeStrategy,
+            }),
+          },
+        });
+
+        try {
+          const memoryResult = await traceContext.withSpan(memoryReadSpan, async () => {
+            if (isSemanticSearch) {
+              // Semantic search
+              const memMessages = await this.memoryManager.getMessages(
+                oc,
+                oc.userId,
+                oc.conversationId,
+                resolvedMemory.contextLimit,
+                {
+                  useSemanticSearch: true,
+                  currentQuery,
+                  semanticLimit,
+                  semanticThreshold,
+                  mergeStrategy,
+                  traceContext: traceContext,
+                  parentMemorySpan: memoryReadSpan,
+                },
+              );
+              buffer.ingestUIMessages(memMessages, true);
+              return memMessages;
+            }
+            // Regular memory context
+            // Convert model messages to UI for memory context if needed
+            const inputForMemory =
+              typeof resolvedInput === "string"
+                ? resolvedInput
+                : Array.isArray(resolvedInput) && (resolvedInput as any[])[0]?.parts
+                  ? (resolvedInput as UIMessage[])
+                  : convertModelMessagesToUIMessages(resolvedInput as BaseMessage[]);
+
+            const result = await this.memoryManager.prepareConversationContext(
+              oc,
+              inputForMemory,
+              oc.userId,
+              oc.conversationId,
+              resolvedMemory.contextLimit,
+              { persistInput: shouldPersistInputImmediately },
+            );
+
+            // Update conversation ID
+            oc.conversationId = result.conversationId;
+            if (oc.resolvedMemory) {
+              oc.resolvedMemory.conversationId = result.conversationId;
+            }
+
+            buffer.ingestUIMessages(result.messages, true);
+
+            if (
+              shouldPersistMemory &&
+              speculativeInputGuardrail &&
+              !shouldPersistInputImmediately
+            ) {
+              this.queueSaveInputWhenSpeculativeInputGuardrailPasses(
+                speculativeInputGuardrail,
+                oc,
+                inputForMemory,
+              );
+            }
+
+            return result.messages;
+          });
+
+          const retrievedMessagesCount = Array.isArray(memoryResult) ? memoryResult.length : 0;
+
+          traceContext.endChildSpan(memoryReadSpan, "completed", {
+            output: memoryResult,
+            attributes: {
+              "memory.message_count": retrievedMessagesCount,
+            },
+          });
+
+          // Ensure conversation ID exists for semantic search
+          if (isSemanticSearch && !oc.conversationId) {
+            oc.conversationId = randomUUID();
+            if (oc.resolvedMemory) {
+              oc.resolvedMemory.conversationId = oc.conversationId;
+            }
+          }
+
+          memoryContextMessages.push(...memoryResult);
+
+          // When using semantic search, also persist the current input in background
+          // so user messages are stored and embedded consistently.
+          if (isSemanticSearch && shouldPersistMemory && oc.userId && oc.conversationId) {
+            try {
+              const inputForMemory =
+                typeof resolvedInput === "string"
+                  ? resolvedInput
+                  : Array.isArray(resolvedInput) && (resolvedInput as any[])[0]?.parts
+                    ? (resolvedInput as UIMessage[])
+                    : convertModelMessagesToUIMessages(resolvedInput as BaseMessage[]);
+              if (!speculativeInputGuardrail || speculativeInputGuardrail.hasPassed()) {
+                this.memoryManager.queueSaveInput(oc, inputForMemory, oc.userId, oc.conversationId);
+              } else {
+                this.queueSaveInputWhenSpeculativeInputGuardrailPasses(
+                  speculativeInputGuardrail,
+                  oc,
+                  inputForMemory,
+                );
+              }
+            } catch (_e) {
+              // Non-fatal: background persistence should not block message preparation
+            }
+          }
+        } catch (error) {
+          traceContext.endChildSpan(memoryReadSpan, "error", {
+            error: error as Error,
+          });
+          throw error;
+        }
+      }
+    }
 
     // Get system message with retriever context and working memory
-    const systemMessage = await this.getSystemMessage(resolvedInput, oc, options);
+    const systemMessage = await this.getSystemMessage(resolvedInput, oc, options, runtimeToolkits);
     if (systemMessage) {
       const systemMessagesAsUI: UIMessage[] = (() => {
         if (typeof systemMessage === "string") {
@@ -3882,133 +5223,8 @@ export class Agent {
       });
     }
 
-    const canIUseMemory = options?.userId && options.conversationId;
-
-    // Load memory context if available (already returns UIMessages)
-    if (canIUseMemory) {
-      // Check if we should use semantic search
-      // Default to true if vector support is available
-      const useSemanticSearch = options?.semanticMemory?.enabled ?? this.hasSemanticSearchSupport();
-
-      // Extract user query for semantic search if enabled
-      const currentQuery = useSemanticSearch ? this.extractUserQuery(resolvedInput) : undefined;
-
-      // Prepare memory read parameters
-      const semanticLimit = options?.semanticMemory?.semanticLimit ?? 5;
-      const semanticThreshold = options?.semanticMemory?.semanticThreshold ?? 0.7;
-      const mergeStrategy = options?.semanticMemory?.mergeStrategy ?? "append";
-      const isSemanticSearch = useSemanticSearch && currentQuery;
-
-      const traceContext = oc.traceContext;
-
-      if (traceContext) {
-        // Create unified memory read span
-
-        const spanInput = {
-          query: isSemanticSearch ? currentQuery : resolvedInput,
-          userId: options?.userId,
-          conversationId: options?.conversationId,
-        };
-        const memoryReadSpan = traceContext.createChildSpan("memory.read", "memory", {
-          label: isSemanticSearch ? "Semantic Memory Read" : "Memory Context Read",
-          attributes: {
-            "memory.operation": "read",
-            "memory.semantic": isSemanticSearch,
-            input: safeStringify(spanInput),
-            ...(isSemanticSearch && {
-              "memory.semantic.limit": semanticLimit,
-              "memory.semantic.threshold": semanticThreshold,
-              "memory.semantic.merge_strategy": mergeStrategy,
-            }),
-          },
-        });
-
-        try {
-          const memoryResult = await traceContext.withSpan(memoryReadSpan, async () => {
-            if (isSemanticSearch) {
-              // Semantic search
-              const memMessages = await this.memoryManager.getMessages(
-                oc,
-                oc.userId,
-                oc.conversationId,
-                options?.contextLimit,
-                {
-                  useSemanticSearch: true,
-                  currentQuery,
-                  semanticLimit,
-                  semanticThreshold,
-                  mergeStrategy,
-                  traceContext: traceContext,
-                  parentMemorySpan: memoryReadSpan,
-                },
-              );
-              buffer.ingestUIMessages(memMessages, true);
-              return memMessages;
-            }
-            // Regular memory context
-            // Convert model messages to UI for memory context if needed
-            const inputForMemory =
-              typeof resolvedInput === "string"
-                ? resolvedInput
-                : Array.isArray(resolvedInput) && (resolvedInput as any[])[0]?.parts
-                  ? (resolvedInput as UIMessage[])
-                  : convertModelMessagesToUIMessages(resolvedInput as BaseMessage[]);
-
-            const result = await this.memoryManager.prepareConversationContext(
-              oc,
-              inputForMemory,
-              oc.userId,
-              oc.conversationId,
-              options?.contextLimit,
-            );
-
-            // Update conversation ID
-            oc.conversationId = result.conversationId;
-
-            buffer.ingestUIMessages(result.messages, true);
-
-            return result.messages;
-          });
-
-          const retrievedMessagesCount = Array.isArray(memoryResult) ? memoryResult.length : 0;
-
-          traceContext.endChildSpan(memoryReadSpan, "completed", {
-            output: memoryResult,
-            attributes: {
-              "memory.message_count": retrievedMessagesCount,
-            },
-          });
-
-          // Ensure conversation ID exists for semantic search
-          if (isSemanticSearch && !oc.conversationId) {
-            oc.conversationId = randomUUID();
-          }
-
-          // Add memory messages
-          messages.push(...memoryResult);
-
-          // When using semantic search, also persist the current input in background
-          // so user messages are stored and embedded consistently.
-          if (isSemanticSearch && oc.userId && oc.conversationId) {
-            try {
-              const inputForMemory =
-                typeof resolvedInput === "string"
-                  ? resolvedInput
-                  : Array.isArray(resolvedInput) && (resolvedInput as any[])[0]?.parts
-                    ? (resolvedInput as UIMessage[])
-                    : convertModelMessagesToUIMessages(resolvedInput as BaseMessage[]);
-              this.memoryManager.queueSaveInput(oc, inputForMemory, oc.userId, oc.conversationId);
-            } catch (_e) {
-              // Non-fatal: background persistence should not block message preparation
-            }
-          }
-        } catch (error) {
-          traceContext.endChildSpan(memoryReadSpan, "error", {
-            error: error as Error,
-          });
-          throw error;
-        }
-      }
+    if (memoryContextMessages.length > 0) {
+      messages.push(...memoryContextMessages);
     }
 
     // Add current input
@@ -4090,6 +5306,24 @@ export class Agent {
     }
   }
 
+  private queueSaveInputWhenSpeculativeInputGuardrailPasses(
+    guardrail: SpeculativeInputGuardrailRun,
+    oc: OperationContext,
+    inputForMemory: string | UIMessage[],
+  ): void {
+    void guardrail
+      .wait()
+      .then((decision) => {
+        if (decision.status !== "passed" || !oc.userId || !oc.conversationId) {
+          return;
+        }
+        this.memoryManager.queueSaveInput(oc, inputForMemory, oc.userId, oc.conversationId);
+      })
+      .catch((error) => {
+        oc.logger?.debug?.("Failed to persist input after speculative guardrail", { error });
+      });
+  }
+
   /**
    * Get system message with dynamic instructions and retriever context
    */
@@ -4098,7 +5332,12 @@ export class Agent {
     input: string | UIMessage[] | BaseMessage[],
     oc: OperationContext,
     options?: BaseGenerationOptions,
+    runtimeToolkits: Toolkit[] = [],
   ): Promise<BaseMessage | BaseMessage[]> {
+    const resolvedMemory = this.resolveMemoryRuntimeOptions(options, oc);
+    const workingMemoryConversationId = oc.conversationId ?? resolvedMemory.conversationId;
+    const workingMemoryUserId = oc.userId ?? resolvedMemory.userId;
+
     // Resolve dynamic instructions
     const promptHelper = VoltOpsClientClass.createPromptHelperWithFallback(
       this.id,
@@ -4109,6 +5348,7 @@ export class Agent {
 
     const dynamicValueOptions: DynamicValueOptions = {
       context: oc.context,
+      headers: oc.requestHeaders,
       prompts: promptHelper,
     };
 
@@ -4169,17 +5409,23 @@ export class Agent {
       retrieverContext = await this.getRetrieverContext(input, oc);
     }
 
-    // Get working memory instructions if available
+    // Get working memory instructions if available.
+    // Prefer conversation scope when conversationId exists; otherwise fall back to user scope.
     let workingMemoryContext: string | null = null;
-    if (this.hasWorkingMemorySupport() && options?.conversationId) {
+    const workingMemoryLookup =
+      workingMemoryConversationId || workingMemoryUserId
+        ? {
+            ...(workingMemoryConversationId ? { conversationId: workingMemoryConversationId } : {}),
+            ...(workingMemoryUserId ? { userId: workingMemoryUserId } : {}),
+          }
+        : undefined;
+    if (this.hasWorkingMemorySupport() && workingMemoryLookup) {
       const memory = this.memoryManager.getMemory();
 
       if (memory) {
         // Get full working memory instructions with current data
-        const workingMemoryInstructions = await memory.getWorkingMemoryInstructions({
-          conversationId: options.conversationId,
-          userId: options.userId,
-        });
+        const workingMemoryInstructions =
+          await memory.getWorkingMemoryInstructions(workingMemoryLookup);
 
         if (workingMemoryInstructions) {
           workingMemoryContext = `\n\n${workingMemoryInstructions}`;
@@ -4190,10 +5436,7 @@ export class Agent {
           const rootSpan = oc.traceContext.getRootSpan();
 
           // Get the raw working memory content
-          const workingMemoryContent = await memory.getWorkingMemory({
-            conversationId: options.conversationId,
-            userId: options.userId,
-          });
+          const workingMemoryContent = await memory.getWorkingMemory(workingMemoryLookup);
 
           if (workingMemoryContent) {
             rootSpan.setAttribute("agent.workingMemory.content", workingMemoryContent);
@@ -4261,6 +5504,7 @@ export class Agent {
           retrieverContext,
           workingMemoryContext,
           oc,
+          runtimeToolkits,
         );
 
         return {
@@ -4277,6 +5521,7 @@ export class Agent {
       retrieverContext,
       workingMemoryContext,
       oc,
+      runtimeToolkits,
     );
 
     return {
@@ -4288,8 +5533,44 @@ export class Agent {
   /**
    * Add toolkit instructions
    */
-  private addToolkitInstructions(baseInstructions: string): string {
-    const toolkits = this.toolManager.getToolkits();
+  private addToolkitInstructions(
+    baseInstructions: string,
+    runtimeToolkits: Toolkit[] = [],
+  ): string {
+    type ToolkitInstructionSource = {
+      name: string;
+      instructions?: string;
+      addInstructions?: boolean;
+    };
+
+    const toolkits: ToolkitInstructionSource[] = this.toolManager.getToolkits().map((toolkit) => ({
+      name: toolkit.name,
+      instructions: toolkit.instructions,
+      addInstructions: toolkit.addInstructions,
+    }));
+    const toolkitIndexByName = new Map<string, number>();
+
+    for (const [index, toolkit] of toolkits.entries()) {
+      toolkitIndexByName.set(toolkit.name, index);
+    }
+
+    for (const runtimeToolkit of runtimeToolkits) {
+      const runtimeToolkitSource: ToolkitInstructionSource = {
+        name: runtimeToolkit.name,
+        instructions: runtimeToolkit.instructions,
+        addInstructions: runtimeToolkit.addInstructions,
+      };
+      const existingIndex = toolkitIndexByName.get(runtimeToolkit.name);
+      if (existingIndex === undefined) {
+        toolkitIndexByName.set(runtimeToolkit.name, toolkits.length);
+        toolkits.push(runtimeToolkitSource);
+        continue;
+      }
+
+      // Keep static ordering, but prefer runtime toolkit definitions on name collisions.
+      toolkits[existingIndex] = runtimeToolkitSource;
+    }
+
     let toolInstructions = "";
 
     for (const toolkit of toolkits) {
@@ -4309,11 +5590,12 @@ export class Agent {
     retrieverContext: string | null,
     workingMemoryContext: string | null,
     oc: OperationContext,
+    runtimeToolkits: Toolkit[] = [],
   ): Promise<string> {
     let content = baseContent;
 
     // Add toolkit instructions
-    content = this.addToolkitInstructions(content);
+    content = this.addToolkitInstructions(content, runtimeToolkits);
 
     // Add markdown instruction
     if (this.markdown) {
@@ -4341,6 +5623,16 @@ export class Agent {
     }
 
     return content;
+  }
+
+  private extractToolkits(items: (BaseTool | Toolkit)[]): Toolkit[] {
+    return items.filter(
+      (item): item is Toolkit =>
+        typeof item === "object" &&
+        item !== null &&
+        "tools" in item &&
+        Array.isArray((item as Toolkit).tools),
+    );
   }
 
   /**
@@ -4518,10 +5810,12 @@ export class Agent {
         (this.prompts
           ? {
               context: oc.context,
+              headers: oc.requestHeaders,
               prompts: this.prompts,
             }
           : {
               context: oc.context,
+              headers: oc.requestHeaders,
               prompts: {
                 getPrompt: async () => ({ type: "text" as const, text: "" }),
               },
@@ -4619,6 +5913,10 @@ export class Agent {
   }
 
   private isRetryableError(error: unknown): boolean {
+    if (isVoltAgentError(error) && error.code === "STRUCTURED_OUTPUT_NOT_GENERATED") {
+      return true;
+    }
+
     const retryable = (error as { isRetryable?: boolean } | undefined)?.isRetryable;
     if (typeof retryable === "boolean") {
       return retryable;
@@ -4773,7 +6071,7 @@ export class Agent {
           const canRetry = retryEligible && !isLastAttempt;
 
           if (canRetry) {
-            const retryDelayMs = Math.min(1000 * 2 ** attemptIndex, 10000);
+            const retryDelayMs = computeRetryDelayMs(error, attemptIndex);
             logger.debug(`[Agent:${this.name}] - Model attempt failed, retrying`, {
               operation,
               modelName,
@@ -4865,15 +6163,24 @@ export class Agent {
   private async probeStreamStart<PART extends { type?: string }>(
     stream: AsyncIterableStream<PART>,
     state: { hasOutput: boolean; lastError?: unknown },
-  ): Promise<{ status: "ok" } | { status: "error"; error: unknown }> {
+  ): Promise<
+    | { status: "ok"; stream: AsyncIterableStream<PART> }
+    | { status: "error"; error: unknown; stream: AsyncIterableStream<PART> }
+  > {
     const readableStream = stream as ReadableStream<PART>;
-    const reader =
-      readableStream && typeof readableStream.getReader === "function"
-        ? readableStream.getReader()
-        : null;
-    if (!reader) {
-      return { status: "ok" };
+    const canTee =
+      readableStream &&
+      typeof readableStream.getReader === "function" &&
+      typeof readableStream.tee === "function";
+
+    if (!canTee) {
+      return { status: "ok", stream };
     }
+
+    const [probeReadable, passthroughReadable] = readableStream.tee();
+    const passthroughStream = this.toAsyncIterableStream(passthroughReadable);
+    const reader = probeReadable.getReader();
+
     let sawNonStart = false;
 
     try {
@@ -4895,23 +6202,123 @@ export class Agent {
             (value as { error?: unknown }).error ??
             state.lastError ??
             new Error("Stream error before output");
-          return { status: "error", error };
+          return { status: "error", error, stream: passthroughStream };
         }
         state.hasOutput = true;
-        return { status: "ok" };
+        return { status: "ok", stream: passthroughStream };
       }
     } catch (error) {
-      return { status: "error", error: state.lastError ?? error };
+      return {
+        status: "error",
+        error: state.lastError ?? error,
+        stream: passthroughStream,
+      };
     } finally {
-      try {
-        await reader.cancel();
-      } catch (_) {
+      void reader.cancel().catch(() => {
         // Ignore probe cancellation errors.
+      });
+
+      try {
+        reader.releaseLock();
+      } catch (_) {
+        // Ignore lock release errors.
       }
     }
 
     const error = state.lastError ?? new Error("Stream ended before output");
-    return sawNonStart ? { status: "ok" } : { status: "error", error };
+    return sawNonStart
+      ? { status: "ok", stream: passthroughStream }
+      : { status: "error", error, stream: passthroughStream };
+  }
+
+  private cloneResultWithFullStream<
+    TResult extends {
+      fullStream: AsyncIterableStream<unknown>;
+    },
+  >(result: TResult, fullStream: TResult["fullStream"]): TResult {
+    const prototype = Object.getPrototypeOf(result);
+    const clone = Object.create(prototype) as TResult;
+    const descriptors = Object.getOwnPropertyDescriptors(result);
+    Object.defineProperties(clone, descriptors);
+    Object.defineProperty(clone, "fullStream", {
+      value: fullStream,
+      writable: true,
+      configurable: true,
+      enumerable: true,
+    });
+    return clone;
+  }
+
+  private withProbedFullStream<
+    TResult extends {
+      fullStream: AsyncIterableStream<unknown>;
+    },
+  >(
+    result: TResult,
+    originalFullStream: TResult["fullStream"],
+    probedFullStream: TResult["fullStream"],
+  ): TResult {
+    if (probedFullStream === originalFullStream) {
+      return result;
+    }
+
+    if (this.usesGetterBasedTeeingFullStream(result)) {
+      // AI SDK stream results expose fullStream via a teeing getter.
+      // Preserving the original instance keeps that multi-consumer behavior intact.
+      return result;
+    }
+
+    return this.cloneResultWithFullStream(result, probedFullStream);
+  }
+
+  private usesGetterBasedTeeingFullStream(result: {
+    fullStream: AsyncIterableStream<unknown>;
+  }): boolean {
+    const descriptor = this.findPropertyDescriptor(result, "fullStream");
+    return (
+      typeof descriptor?.get === "function" &&
+      typeof (result as { teeStream?: unknown }).teeStream === "function"
+    );
+  }
+
+  private findPropertyDescriptor(
+    target: object,
+    propertyName: string,
+  ): PropertyDescriptor | undefined {
+    let current: object | null = target;
+    while (current) {
+      const descriptor = Object.getOwnPropertyDescriptor(current, propertyName);
+      if (descriptor) {
+        return descriptor;
+      }
+      current = Object.getPrototypeOf(current);
+    }
+    return undefined;
+  }
+
+  private toAsyncIterableStream<T>(stream: ReadableStream<T>): AsyncIterableStream<T> {
+    const asyncStream = stream as AsyncIterableStream<T>;
+
+    if (!asyncStream[Symbol.asyncIterator]) {
+      asyncStream[Symbol.asyncIterator] = async function* () {
+        const reader = stream.getReader();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) {
+              break;
+            }
+            if (value !== undefined) {
+              yield value;
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      };
+    }
+
+    return asyncStream;
   }
 
   private discardStream(stream: AsyncIterableStream<unknown>): void {
@@ -4927,6 +6334,7 @@ export class Agent {
     maxSteps: number,
     options?: BaseGenerationOptions,
   ): Promise<Record<string, any>> {
+    const resolvedMemory = this.resolveMemoryRuntimeOptions(options, oc);
     const hooks = this.getMergedHooks(options);
     const createToolExecuteFunction = this.createToolExecutionFactory(oc, hooks);
 
@@ -4939,13 +6347,13 @@ export class Agent {
         currentHistoryEntryId: oc.operationId,
         operationContext: oc,
         maxSteps: maxSteps,
-        conversationId: options?.conversationId,
-        userId: options?.userId,
+        conversationId: resolvedMemory.conversationId,
+        userId: resolvedMemory.userId,
       });
       runtimeTools.push(delegateTool);
     }
     // Add working memory tools if Memory V2 with working memory is configured
-    const workingMemoryTools = this.createWorkingMemoryTools(options);
+    const workingMemoryTools = this.createWorkingMemoryTools(options, oc);
     if (workingMemoryTools.length > 0) {
       runtimeTools.push(...workingMemoryTools);
     }
@@ -4959,18 +6367,18 @@ export class Agent {
     const toolRouting = this.resolveToolRouting(options);
     oc.systemContext.set(TOOL_ROUTING_CONTEXT_KEY, toolRouting);
     if (toolRouting === false) {
-      const supportNames = this.getToolRoutingSupportToolNames();
-      const allNames = new Set([
-        ...Object.keys(preparedStaticTools),
-        ...Object.keys(preparedDynamicTools),
-      ]);
-      const conflicts = [...allNames].filter((name) => supportNames.has(name));
-      if (conflicts.length > 0) {
+      const conflicts = new Set<string>();
+      for (const tool of [...this.toolManager.getAllTools(), ...tempManager.getAllTools()]) {
+        if (this.isToolRoutingSupportTool(tool)) {
+          conflicts.add(tool.name);
+        }
+      }
+      if (conflicts.size > 0) {
         throw new Error(
           [
-            "toolRouting is disabled but reserved routing tool names are in use:",
-            conflicts.join(", "),
-            "Rename these tools or enable toolRouting to use the built-in names.",
+            "toolRouting is disabled but internal routing support tools are in use:",
+            Array.from(conflicts).join(", "),
+            "Enable toolRouting or remove internal routing tools before disabling it for this request.",
           ].join(" "),
         );
       }
@@ -5053,7 +6461,8 @@ export class Agent {
       // Push execution metadata into systemContext for tools to consume
       oc.systemContext.set("agentId", this.id);
       oc.systemContext.set("historyEntryId", oc.operationId);
-      oc.systemContext.set("parentToolSpan", toolSpan);
+
+      executionOptions.parentToolSpan = toolSpan;
 
       const hasOutputOverride = (
         value: unknown,
@@ -5153,7 +6562,8 @@ export class Agent {
             toolArguments: args,
           },
         });
-        const errorResult = buildToolErrorResult(error, toolCallId, tool.name);
+        let errorOutputOverride: unknown;
+        let hasErrorOutputOverride = false;
 
         spanOutcome = { status: "error", error: voltAgentError };
 
@@ -5173,6 +6583,20 @@ export class Agent {
           options: executionOptions,
         });
 
+        const onToolErrorResult = await hooks.onToolError?.({
+          agent: this,
+          tool,
+          args,
+          error: voltAgentError,
+          originalError: error,
+          context: oc,
+          options: executionOptions,
+        });
+        if (hasOutputOverride(onToolErrorResult)) {
+          errorOutputOverride = onToolErrorResult.output;
+          hasErrorOutputOverride = true;
+        }
+
         await hooks.onToolEnd?.({
           agent: this,
           tool,
@@ -5186,13 +6610,18 @@ export class Agent {
           oc.abortController.abort(errorValue);
         }
 
-        return errorResult;
+        if (hasErrorOutputOverride) {
+          return errorOutputOverride;
+        }
+
+        return buildToolErrorResult(error, toolCallId, tool.name);
       };
 
       const execute = tool.execute;
       if (execute && isAsyncGeneratorFunction(execute)) {
         return async function* (this: Agent): AsyncGenerator<any, void, void> {
           try {
+            await this.waitForSpeculativeInputGuardrail(oc);
             await oc.traceContext.withSpan(toolSpan, async () => {
               await runToolStartHooks();
             });
@@ -5253,6 +6682,7 @@ export class Agent {
 
       return oc.traceContext.withSpan(toolSpan, async () => {
         try {
+          await this.waitForSpeculativeInputGuardrail(oc);
           // Call tool start hook - can throw ToolDeniedError
           await runToolStartHooks();
 
@@ -5292,10 +6722,7 @@ export class Agent {
     if (!tool || typeof tool !== "object") {
       return false;
     }
-    if (TOOL_ROUTING_INTERNAL_TOOL_SYMBOL in tool) {
-      return true;
-    }
-    return tool.name === TOOL_ROUTING_SEARCH_TOOL_NAME || tool.name === TOOL_ROUTING_CALL_TOOL_NAME;
+    return Object.prototype.hasOwnProperty.call(tool, TOOL_ROUTING_INTERNAL_TOOL_SYMBOL);
   }
 
   private isToolExecutableForRouting(tool: BaseTool | ProviderTool): boolean {
@@ -5534,7 +6961,10 @@ export class Agent {
           topK ?? toolRouting?.topK ?? embeddingTopK ?? DEFAULT_TOOL_SEARCH_TOP_K,
         );
         const candidates = this.buildToolSearchCandidates();
-        const parentToolSpan = oc.systemContext.get("parentToolSpan") as Span | undefined;
+        // Check both options and systemContext for backward compatibility, prefer options
+        const parentToolSpan =
+          ((options as any).parentToolSpan as Span | undefined) ||
+          (oc.systemContext.get("parentToolSpan") as Span | undefined);
         const selectionSpanAttributes = {
           "tool.name": TOOL_ROUTING_SEARCH_TOOL_NAME,
           "tool.search.name": TOOL_ROUTING_SEARCH_TOOL_NAME,
@@ -5702,13 +7132,36 @@ export class Agent {
         if (schema && typeof schema.safeParse === "function") {
           const parsed = schema.safeParse(rawArgs);
           if (!parsed.success) {
-            const error = new Error(
-              `Invalid arguments for tool "${name}": ${parsed.error.message}`,
+            const issues =
+              (parsed.error as { issues?: unknown; errors?: unknown }).issues ??
+              (parsed.error as { issues?: unknown; errors?: unknown }).errors ??
+              [];
+            const coercedArgs = coerceStringifiedJsonToolArgs(
+              rawArgs,
+              Array.isArray(issues) ? issues : [],
             );
-            Object.assign(error, { validationErrors: parsed.error.errors });
-            throw error;
+
+            if (coercedArgs) {
+              const reparsed = schema.safeParse(coercedArgs);
+              if (reparsed.success) {
+                parsedArgs = reparsed.data as Record<string, unknown>;
+              } else {
+                const error = new Error(
+                  `Invalid arguments for tool "${name}": ${reparsed.error.message}`,
+                );
+                Object.assign(error, { validationErrors: reparsed.error.errors });
+                throw error;
+              }
+            } else {
+              const error = new Error(
+                `Invalid arguments for tool "${name}": ${parsed.error.message}`,
+              );
+              Object.assign(error, { validationErrors: parsed.error.errors });
+              throw error;
+            }
+          } else {
+            parsedArgs = parsed.data as Record<string, unknown>;
           }
-          parsedArgs = parsed.data as Record<string, unknown>;
         }
 
         await this.ensureToolApproval(
@@ -5802,6 +7255,17 @@ export class Agent {
       throw new Error("Provider tool did not return a result.");
     }
 
+    const hasOutputOverride = (
+      value: unknown,
+    ): value is {
+      output?: unknown;
+    } => {
+      if (!value || typeof value !== "object") {
+        return false;
+      }
+      return Object.prototype.hasOwnProperty.call(value, "output");
+    };
+
     const toolError =
       toolResult.output && typeof toolResult.output === "object" && "error" in toolResult.output
         ? String((toolResult.output as { error?: unknown }).error ?? "Tool error")
@@ -5809,6 +7273,24 @@ export class Agent {
     const hookError = toolError
       ? createVoltAgentError(toolError, { stage: "tool_execution" })
       : undefined;
+    let errorOutputOverride: unknown;
+    let hasErrorOutputOverride = false;
+
+    if (toolError && hookError) {
+      const onToolErrorResult = await hooks.onToolError?.({
+        agent: this,
+        tool: tool as any,
+        args,
+        error: hookError,
+        originalError: new Error(toolError),
+        context: oc,
+        options: executionOptions,
+      });
+      if (hasOutputOverride(onToolErrorResult)) {
+        errorOutputOverride = onToolErrorResult.output;
+        hasErrorOutputOverride = true;
+      }
+    }
 
     await hooks.onToolEnd?.({
       agent: this,
@@ -5820,6 +7302,9 @@ export class Agent {
     });
 
     if (toolError) {
+      if (hasErrorOutputOverride) {
+        return errorOutputOverride;
+      }
       throw new Error(toolError);
     }
 
@@ -5901,6 +7386,7 @@ export class Agent {
       finalizeLLMSpan(SpanStatusCode.OK, {
         usage: resolvedUsage,
         finishReason: response.finishReason,
+        providerMetadata: (response as { providerMetadata?: unknown }).providerMetadata,
       });
 
       return response;
@@ -5910,108 +7396,87 @@ export class Agent {
     }
   }
 
+  private getSpeculativeInputGuardrail(oc: OperationContext): SpeculativeInputGuardrailRun | null {
+    return (
+      (oc.systemContext.get(SPECULATIVE_INPUT_GUARDRAIL_CONTEXT_KEY) as
+        | SpeculativeInputGuardrailRun
+        | undefined) ?? null
+    );
+  }
+
+  private async waitForSpeculativeInputGuardrail(oc: OperationContext): Promise<void> {
+    const guardrail = this.getSpeculativeInputGuardrail(oc);
+    if (!guardrail) {
+      return;
+    }
+
+    const decision = await guardrail.wait();
+    if (decision.status === "blocked") {
+      throw decision.error;
+    }
+  }
+
   /**
    * Create step handler for memory and hooks
    */
   private createStepHandler(oc: OperationContext, options?: BaseGenerationOptions) {
     const buffer = this.getConversationBuffer(oc);
+    const shouldPersistMemory = this.shouldPersistMemoryForContext(oc);
+    const persistQueue = shouldPersistMemory ? this.getMemoryPersistQueue(oc) : null;
+    const conversationPersistence = this.getConversationPersistenceOptionsForContext(oc);
 
     return async (event: StepResult<ToolSet>) => {
-      // Instead of saving immediately, collect steps in context for batch processing in onFinish
-      if (event.content && Array.isArray(event.content)) {
-        // Store the step content in context for later processing
-        if (!oc.systemContext.has("conversationSteps")) {
-          oc.systemContext.set("conversationSteps", []);
-        }
-        const conversationSteps = oc.systemContext.get(
-          "conversationSteps",
-        ) as StepResult<ToolSet>[];
-        conversationSteps.push(event);
+      const speculativeInputGuardrail = this.getSpeculativeInputGuardrail(oc);
+      const { shouldFlushForToolCompletion, bailedResult } = this.processStepContent(oc, event);
 
-        // Log each content part
-        for (const part of event.content) {
-          if (part.type === "text") {
-            oc.logger.debug("Step: Text generated", {
-              event: LogEvents.AGENT_STEP_TEXT,
-              textPreview: part.text.substring(0, 100),
-              length: part.text.length,
-            });
-          } else if (part.type === "reasoning") {
-            oc.logger.debug("Step: Reasoning generated", {
-              event: LogEvents.AGENT_STEP_TEXT,
-              textPreview: part.text.substring(0, 100),
-              length: part.text.length,
-            });
-          } else if (part.type === "tool-call") {
-            oc.logger.debug(`Step: Calling tool '${part.toolName}'`, {
-              event: LogEvents.AGENT_STEP_TOOL_CALL,
-              toolName: part.toolName,
-              toolCallId: part.toolCallId,
-              arguments: part.input,
-            });
+      const responseMessages = this.normalizeStepResponseMessages(
+        oc,
+        filterResponseMessages(event.response?.messages),
+      );
+      const hasResponseMessages = Boolean(responseMessages && responseMessages.length > 0);
+      if (hasResponseMessages && responseMessages) {
+        buffer.addModelMessages(responseMessages, "response");
+      }
 
-            oc.logger.debug(
-              buildAgentLogMessage(this.name, ActionType.TOOL_CALL, `Executing ${part.toolName}`),
-              {
-                event: LogEvents.TOOL_EXECUTION_STARTED,
-                toolName: part.toolName,
-                toolCallId: part.toolCallId,
-                args: part.input,
-              },
-            );
-          } else if (part.type === "tool-result") {
-            oc.logger.debug(`Step: Tool '${part.toolName}' completed`, {
-              event: LogEvents.AGENT_STEP_TOOL_RESULT,
-              toolName: part.toolName,
-              toolCallId: part.toolCallId,
-              result: part.output,
-              hasError: Boolean(
-                part.output && typeof part.output === "object" && "error" in part.output,
-              ),
-            });
+      const shouldFlushStepPersistence =
+        conversationPersistence.mode === "step" &&
+        conversationPersistence.flushOnToolResult &&
+        (shouldFlushForToolCompletion || Boolean(bailedResult));
 
-            // Check if this tool result indicates a subagent bail (early termination)
-            const toolResult = part.output;
-            if (Array.isArray(toolResult)) {
-              // Check for bailed result in results array
-              const bailedResult = toolResult.find((r: any) => r.bailed === true);
+      if (
+        conversationPersistence.mode === "step" &&
+        (!speculativeInputGuardrail || speculativeInputGuardrail.hasPassed())
+      ) {
+        await this.recordStepResults(undefined, oc, {
+          awaitPersistence: shouldFlushStepPersistence,
+        });
+      }
 
-              if (bailedResult) {
-                const agentName = bailedResult.agentName || "unknown";
-                const response = String(bailedResult.response || "");
-
-                oc.logger.info("Subagent bailed during stream - aborting supervisor stream", {
-                  event: LogEvents.AGENT_STEP_TOOL_RESULT,
-                  agentName,
-                  bailed: true,
-                });
-
-                // Store bailed result for retrieval in onFinish
-                oc.systemContext.set("bailedResult", {
-                  agentName,
-                  response,
-                });
-
-                // Abort the stream with BailError to signal early termination
-                oc.abortController.abort(createBailError(agentName, response));
-                return; // Stop processing this step
-              }
-            }
-          } else if (part.type === "tool-error") {
-            oc.logger.debug(`Step: Tool '${part.toolName}' error`, {
-              event: LogEvents.AGENT_STEP_TOOL_RESULT,
-              toolName: part.toolName,
-              toolCallId: part.toolCallId,
-              error: part.error,
-              hasError: true,
-            });
+      if (
+        shouldPersistMemory &&
+        persistQueue &&
+        (!speculativeInputGuardrail || speculativeInputGuardrail.hasPassed()) &&
+        conversationPersistence.mode === "step" &&
+        (hasResponseMessages || shouldFlushStepPersistence)
+      ) {
+        try {
+          if (shouldFlushStepPersistence) {
+            await persistQueue.flush(buffer, oc);
+          } else {
+            persistQueue.scheduleSave(buffer, oc);
           }
+        } catch (error) {
+          oc.logger.debug("Failed to persist step checkpoint", {
+            error,
+            conversationId: oc.conversationId,
+            userId: oc.userId,
+          });
         }
       }
 
-      const responseMessages = filterResponseMessages(event.response?.messages);
-      if (responseMessages && responseMessages.length > 0) {
-        buffer.addModelMessages(responseMessages, "response");
+      if (bailedResult) {
+        oc.abortController.abort(createBailError(bailedResult.agentName, bailedResult.response));
+        return;
       }
 
       // Call hooks
@@ -6020,16 +7485,129 @@ export class Agent {
     };
   }
 
+  private processStepContent(
+    oc: OperationContext,
+    event: StepResult<ToolSet>,
+  ): {
+    shouldFlushForToolCompletion: boolean;
+    bailedResult?: { agentName: string; response: string };
+  } {
+    if (!event.content || !Array.isArray(event.content)) {
+      return { shouldFlushForToolCompletion: false };
+    }
+
+    if (!oc.systemContext.has("conversationSteps")) {
+      oc.systemContext.set("conversationSteps", []);
+    }
+
+    const conversationSteps = oc.systemContext.get("conversationSteps") as StepResult<ToolSet>[];
+    conversationSteps.push(event);
+
+    let shouldFlushForToolCompletion = false;
+    let bailedResult: { agentName: string; response: string } | undefined;
+
+    for (const part of event.content) {
+      if (part.type === "text" || part.type === "reasoning") {
+        oc.logger.debug("Step: Text generated", {
+          event: LogEvents.AGENT_STEP_TEXT,
+          textPreview: part.text.substring(0, 100),
+          length: part.text.length,
+        });
+        continue;
+      }
+
+      if (part.type === "tool-call") {
+        oc.logger.debug(`Step: Calling tool '${part.toolName}'`, {
+          event: LogEvents.AGENT_STEP_TOOL_CALL,
+          toolName: part.toolName,
+          toolCallId: part.toolCallId,
+          arguments: part.input,
+        });
+
+        oc.logger.debug(
+          buildAgentLogMessage(this.name, ActionType.TOOL_CALL, `Executing ${part.toolName}`),
+          {
+            event: LogEvents.TOOL_EXECUTION_STARTED,
+            toolName: part.toolName,
+            toolCallId: part.toolCallId,
+            args: part.input,
+          },
+        );
+        continue;
+      }
+
+      if (part.type === "tool-result") {
+        shouldFlushForToolCompletion = true;
+        oc.logger.debug(`Step: Tool '${part.toolName}' completed`, {
+          event: LogEvents.AGENT_STEP_TOOL_RESULT,
+          toolName: part.toolName,
+          toolCallId: part.toolCallId,
+          result: part.output,
+          hasError: Boolean(
+            part.output && typeof part.output === "object" && "error" in part.output,
+          ),
+        });
+
+        const bailFromToolResult = this.resolveBailedResultFromToolOutput(part.output);
+        if (bailFromToolResult) {
+          oc.logger.info("Subagent bailed during stream - aborting supervisor stream", {
+            event: LogEvents.AGENT_STEP_TOOL_RESULT,
+            agentName: bailFromToolResult.agentName,
+            bailed: true,
+          });
+          oc.systemContext.set("bailedResult", bailFromToolResult);
+          bailedResult = bailFromToolResult;
+        }
+        continue;
+      }
+
+      if (part.type === "tool-error") {
+        shouldFlushForToolCompletion = true;
+        oc.logger.debug(`Step: Tool '${part.toolName}' error`, {
+          event: LogEvents.AGENT_STEP_TOOL_RESULT,
+          toolName: part.toolName,
+          toolCallId: part.toolCallId,
+          error: part.error,
+          hasError: true,
+        });
+      }
+    }
+
+    return {
+      shouldFlushForToolCompletion,
+      bailedResult,
+    };
+  }
+
+  private resolveBailedResultFromToolOutput(
+    toolOutput: unknown,
+  ): { agentName: string; response: string } | undefined {
+    if (!Array.isArray(toolOutput)) {
+      return undefined;
+    }
+
+    const bailedToolResult = toolOutput.find((result: any) => result?.bailed === true);
+    if (!bailedToolResult) {
+      return undefined;
+    }
+
+    return {
+      agentName: String(bailedToolResult.agentName || "unknown"),
+      response: String(bailedToolResult.response || ""),
+    };
+  }
+
   private recordStepResults(
     steps: ReadonlyArray<StepResult<ToolSet>> | undefined,
     oc: OperationContext,
-  ): void {
+    options?: { awaitPersistence?: boolean },
+  ): Promise<void> {
     const storedSteps =
       (steps && steps.length > 0 ? steps : undefined) ||
       (oc.systemContext.get("conversationSteps") as StepResult<ToolSet>[] | undefined);
 
     if (!storedSteps?.length) {
-      return;
+      return Promise.resolve();
     }
 
     if (!oc.conversationSteps) {
@@ -6041,7 +7619,7 @@ export class Agent {
     const newSteps = storedSteps.slice(previouslyPersistedCount);
 
     if (!newSteps.length) {
-      return;
+      return Promise.resolve();
     }
 
     oc.systemContext.set(STEP_PERSIST_COUNT_KEY, previouslyPersistedCount + newSteps.length);
@@ -6173,8 +7751,13 @@ export class Agent {
       recordTimestamp = new Date().toISOString();
     });
 
-    if (stepRecords.length > 0 && oc.userId && oc.conversationId) {
-      void this.memoryManager
+    if (
+      this.shouldPersistMemoryForContext(oc) &&
+      stepRecords.length > 0 &&
+      oc.userId &&
+      oc.conversationId
+    ) {
+      const persistStepsPromise = this.memoryManager
         .saveConversationSteps(oc, stepRecords, oc.userId, oc.conversationId)
         .catch((error) => {
           oc.logger.debug("Failed to persist conversation steps", {
@@ -6183,7 +7766,15 @@ export class Agent {
             userId: oc.userId,
           });
         });
+
+      if (options?.awaitPersistence) {
+        return persistStepsPromise;
+      }
+
+      void persistStepsPromise;
     }
+
+    return Promise.resolve();
   }
 
   /**
@@ -6237,6 +7828,17 @@ export class Agent {
         }
         if (resOptions && typeof resOptions === "object") {
           return resOptions as OnToolEndHookResult;
+        }
+        return undefined;
+      },
+      onToolError: async (...args) => {
+        const resOptions = await options.hooks?.onToolError?.(...args);
+        const resThis = await this.hooks.onToolError?.(...args);
+        if (resThis && typeof resThis === "object") {
+          return resThis as OnToolErrorHookResult;
+        }
+        if (resOptions && typeof resOptions === "object") {
+          return resOptions as OnToolErrorHookResult;
         }
         return undefined;
       },
@@ -6362,7 +7964,19 @@ export class Agent {
       throw oc.cancellationError;
     }
 
-    const voltagentError = createVoltAgentError(error);
+    const voltagentError = isVoltAgentError(error) ? error : createVoltAgentError(error);
+    const errorDetails = extractGenerationErrorDetails(voltagentError);
+
+    if (errorDetails.usage || errorDetails.providerMetadata !== undefined) {
+      this.recordRootSpanUsageAndProviderCost(
+        oc.traceContext,
+        errorDetails.usage,
+        errorDetails.providerMetadata,
+      );
+    }
+    if (errorDetails.finishReason) {
+      oc.traceContext.setFinishReason(errorDetails.finishReason);
+    }
 
     oc.traceContext.end("error", error);
 
@@ -6542,7 +8156,6 @@ export class Agent {
       this.toolRouting && typeof this.toolRouting === "object" ? this.toolRouting : undefined;
     const toolRoutingState: AgentToolRoutingState | undefined = toolRoutingConfig
       ? (() => {
-          const supportNames = this.getToolRoutingSupportToolNames();
           const searchTool = this.toolManager.getToolByName(TOOL_ROUTING_SEARCH_TOOL_NAME);
           const callTool = this.toolManager.getToolByName(TOOL_ROUTING_CALL_TOOL_NAME);
           const searchApiTool =
@@ -6553,9 +8166,11 @@ export class Agent {
             callTool && this.isToolRoutingSupportTool(callTool)
               ? new ToolManager([callTool], this.logger).getToolsForApi()[0]
               : undefined;
-          const poolApiTools = this.toolPoolManager
-            .getToolsForApi()
-            .filter((tool) => !supportNames.has(tool.name));
+          const poolTools = this.toolPoolManager
+            .getAllTools()
+            .filter((tool) => !this.isToolRoutingSupportTool(tool));
+          const poolApiTools =
+            poolTools.length > 0 ? new ToolManager(poolTools, this.logger).getToolsForApi() : [];
           const exposeApiTools =
             toolRoutingConfig.expose && toolRoutingConfig.expose.length > 0
               ? new ToolManager(toolRoutingConfig.expose, this.logger).getToolsForApi()
@@ -6787,6 +8402,32 @@ export class Agent {
   }
 
   /**
+   * Check whether feedback has already been provided for a feedback metadata object.
+   */
+  public static isFeedbackProvided(feedback?: AgentFeedbackMetadata | null): boolean {
+    return isFeedbackProvidedHelper(feedback);
+  }
+
+  /**
+   * Check whether a message already has feedback marked as provided.
+   */
+  public static isMessageFeedbackProvided(message?: UIMessage | null): boolean {
+    return isMessageFeedbackProvidedHelper(message);
+  }
+
+  /**
+   * Persist a "feedback provided" marker into assistant message metadata.
+   */
+  public async markFeedbackProvided(
+    input: AgentMarkFeedbackProvidedInput,
+  ): Promise<AgentFeedbackMetadata | null> {
+    return await markFeedbackProvidedHelper({
+      memory: this.memoryManager.getMemory(),
+      input,
+    });
+  }
+
+  /**
    * Get memory manager
    */
   public getMemoryManager(): MemoryManager {
@@ -6798,6 +8439,13 @@ export class Agent {
    */
   public getToolManager(): ToolManager {
     return this.toolManager;
+  }
+
+  /**
+   * Get Workspace instance if configured
+   */
+  public getWorkspace(): Workspace | undefined {
+    return this.workspace;
   }
 
   /**
@@ -6818,7 +8466,53 @@ export class Agent {
     if (this.memoryConfigured || this.memory === false) {
       return;
     }
-    this.memoryManager.setMemory(memory);
+    this.memoryManager.setMemory(memory, this.createConversationTitleGenerator(memory));
+  }
+
+  /**
+   * Internal: apply default conversation persistence when none was configured explicitly.
+   */
+  public __setDefaultConversationPersistence(
+    conversationPersistence: AgentConversationPersistenceOptions,
+  ): void {
+    if (this.conversationPersistenceConfigured) {
+      return;
+    }
+
+    this.conversationPersistence =
+      this.normalizeConversationPersistenceOptions(conversationPersistence);
+  }
+
+  /**
+   * Internal: apply a default Workspace instance when none was configured explicitly.
+   */
+  public __setDefaultWorkspace(workspace: Workspace): void {
+    if (this.workspaceConfigured || this.workspace) {
+      return;
+    }
+
+    this.workspace = workspace;
+    if (!this.maxStepsConfigured) {
+      this.maxSteps = 100;
+    }
+
+    const hookOptions = {
+      hooks: this.configuredHooks,
+      workspaceToolkits: this.workspaceToolkitOptions,
+      workspaceSkillsPrompt: this.workspaceSkillsPromptOption,
+    };
+    const onPrepareMessages = resolveWorkspaceSkillsPromptHook(this.workspace, hookOptions);
+    this.hooks = onPrepareMessages
+      ? { ...(this.configuredHooks || {}), onPrepareMessages }
+      : this.configuredHooks || {};
+
+    const workspaceToolkits = buildWorkspaceToolkits(this.workspace, this.workspaceToolkitOptions);
+    if (workspaceToolkits.length > 0) {
+      this.toolManager.addItems(workspaceToolkits);
+      if (this.toolRouting && !this.toolRoutingPoolExplicit) {
+        this.toolPoolManager.addItems(workspaceToolkits);
+      }
+    }
   }
 
   /**
@@ -6888,9 +8582,10 @@ export class Agent {
   private upsertToolRoutingSupportTool(tool: Tool<any, any>): void {
     const existing = this.toolManager.getToolByName(tool.name);
     if (existing && !this.isToolRoutingSupportTool(existing)) {
-      throw new Error(
-        `Tool routing requires reserved tool name "${tool.name}". Rename the conflicting tool to enable tool routing.`,
+      this.logger.debug(
+        `Tool routing support tool "${tool.name}" not added because a user-defined tool with the same name exists.`,
       );
+      return;
     }
 
     if (existing && this.isToolRoutingSupportTool(existing)) {
@@ -7013,13 +8708,42 @@ export class Agent {
         // Extract OperationContext from options if available
         // Since ToolExecuteOptions extends Partial<OperationContext>, we can extract the fields
         const oc = options as OperationContext | undefined;
+        const resolvedMemory = options?.resolvedMemory;
+        const memoryBehaviorOverrides = resolvedMemory
+          ? {
+              ...(resolvedMemory.contextLimit !== undefined
+                ? { contextLimit: resolvedMemory.contextLimit }
+                : {}),
+              ...(resolvedMemory.semanticMemory !== undefined
+                ? { semanticMemory: resolvedMemory.semanticMemory }
+                : {}),
+              ...(resolvedMemory.conversationPersistence !== undefined
+                ? { conversationPersistence: resolvedMemory.conversationPersistence }
+                : {}),
+              ...(resolvedMemory.messageMetadataPersistence !== undefined
+                ? { messageMetadataPersistence: resolvedMemory.messageMetadataPersistence }
+                : {}),
+              ...(resolvedMemory.readOnly !== undefined
+                ? { readOnly: resolvedMemory.readOnly }
+                : {}),
+            }
+          : undefined;
+        const memory =
+          resolvedMemory || options?.conversationId || options?.userId
+            ? {
+                conversationId: resolvedMemory?.conversationId ?? options?.conversationId,
+                userId: resolvedMemory?.userId ?? options?.userId,
+                ...(memoryBehaviorOverrides && Object.keys(memoryBehaviorOverrides).length > 0
+                  ? { options: memoryBehaviorOverrides }
+                  : {}),
+              }
+            : undefined;
 
         // Generate response using this agent
         const result = await this.generateText(prompt, {
           // Pass through the operation context if available
           parentOperationContext: oc,
-          conversationId: options?.conversationId,
-          userId: options?.userId,
+          ...(memory ? { memory } : {}),
         });
 
         // Return the text result
@@ -7058,13 +8782,27 @@ export class Agent {
     });
   }
 
+  private recordRootSpanUsageAndProviderCost(
+    traceContext: AgentTraceContext,
+    usage?: LanguageModelUsage,
+    providerMetadata?: unknown,
+  ): void {
+    this.setTraceContextUsage(traceContext, usage);
+    this.recordProviderCost(traceContext.getRootSpan(), providerMetadata);
+  }
+
   /**
    * Create working memory tools if configured
    */
-  private createWorkingMemoryTools(options?: BaseGenerationOptions): Tool<any, any>[] {
+  private createWorkingMemoryTools(
+    options?: BaseGenerationOptions,
+    operationContext?: OperationContext,
+  ): Tool<any, any>[] {
     if (!this.hasWorkingMemorySupport()) {
       return [];
     }
+    const resolvedMemory = this.resolveMemoryRuntimeOptions(options, operationContext);
+    const isReadOnly = resolvedMemory.readOnly === true;
 
     const memoryManager = this.memoryManager as unknown as MemoryManager;
     const memory = memoryManager.getMemory();
@@ -7083,88 +8821,90 @@ export class Agent {
         parameters: z.object({}),
         execute: async () => {
           const content = await memory.getWorkingMemory({
-            conversationId: options?.conversationId,
-            userId: options?.userId,
+            conversationId: resolvedMemory.conversationId,
+            userId: resolvedMemory.userId,
           });
           return content || "No working memory content found.";
         },
       }),
     );
 
-    // Update Working Memory tool
-    const schema = memory.getWorkingMemorySchema();
-    const template = memory.getWorkingMemoryTemplate();
+    if (!isReadOnly) {
+      // Update Working Memory tool
+      const schema = memory.getWorkingMemorySchema();
+      const template = memory.getWorkingMemoryTemplate();
 
-    // Build parameters based on schema
-    const baseParams = schema
-      ? { content: schema }
-      : { content: z.string().describe("The content to store in working memory") };
+      // Build parameters based on schema
+      const baseParams = schema
+        ? { content: schema }
+        : { content: z.string().describe("The content to store in working memory") };
 
-    const modeParam = {
-      mode: z
-        .enum(["replace", "append"])
-        .default("append")
-        .describe(
-          "How to update: 'append' (default - safely merge with existing) or 'replace' (complete overwrite - DELETES other fields!)",
-        ),
-    };
+      const modeParam = {
+        mode: z
+          .enum(["replace", "append"])
+          .default("append")
+          .describe(
+            "How to update: 'append' (default - safely merge with existing) or 'replace' (complete overwrite - DELETES other fields!)",
+          ),
+      };
 
-    tools.push(
-      createTool({
-        name: "update_working_memory",
-        description: template
-          ? `Update working memory. Default mode is 'append' which safely merges new data. Only use 'replace' if you want to COMPLETELY OVERWRITE all data. Current data is in <current_context>. Template: ${template}`
-          : `Update working memory with important context. Default mode is 'append' which safely merges new data. Only use 'replace' if you want to COMPLETELY OVERWRITE all data. Current data is in <current_context>.`,
-        parameters: z.object({ ...baseParams, ...modeParam }),
-        execute: async ({ content, mode }, oc) => {
-          await memory.updateWorkingMemory({
-            conversationId: options?.conversationId,
-            userId: options?.userId,
-            content,
-            options: {
-              mode: mode as MemoryUpdateMode | undefined,
-            },
-          });
-
-          // Update root span with final content
-          if (oc?.traceContext) {
-            const finalContent = await memory.getWorkingMemory({
-              conversationId: options?.conversationId,
-              userId: options?.userId,
+      tools.push(
+        createTool({
+          name: "update_working_memory",
+          description: template
+            ? `Update working memory. Default mode is 'append' which safely merges new data. Only use 'replace' if you want to COMPLETELY OVERWRITE all data. Current data is in <current_context>. Template: ${template}`
+            : `Update working memory with important context. Default mode is 'append' which safely merges new data. Only use 'replace' if you want to COMPLETELY OVERWRITE all data. Current data is in <current_context>.`,
+          parameters: z.object({ ...baseParams, ...modeParam }),
+          execute: async ({ content, mode }, oc) => {
+            await memory.updateWorkingMemory({
+              conversationId: resolvedMemory.conversationId,
+              userId: resolvedMemory.userId,
+              content,
+              options: {
+                mode: mode as MemoryUpdateMode | undefined,
+              },
             });
-            const rootSpan = oc.traceContext.getRootSpan();
-            rootSpan.setAttribute("agent.workingMemory.finalContent", finalContent || "");
-            rootSpan.setAttribute("agent.workingMemory.lastUpdateTime", new Date().toISOString());
-          }
 
-          return `Working memory ${mode === "replace" ? "replaced" : "updated (appended)"} successfully.`;
-        },
-      }),
-    );
+            // Update root span with final content
+            if (oc?.traceContext) {
+              const finalContent = await memory.getWorkingMemory({
+                conversationId: resolvedMemory.conversationId,
+                userId: resolvedMemory.userId,
+              });
+              const rootSpan = oc.traceContext.getRootSpan();
+              rootSpan.setAttribute("agent.workingMemory.finalContent", finalContent || "");
+              rootSpan.setAttribute("agent.workingMemory.lastUpdateTime", new Date().toISOString());
+            }
 
-    // Clear Working Memory tool (optional, might not always be needed)
-    tools.push(
-      createTool({
-        name: "clear_working_memory",
-        description: "Clear the working memory content",
-        parameters: z.object({}),
-        execute: async (_, oc) => {
-          await memory.clearWorkingMemory({
-            conversationId: options?.conversationId,
-            userId: options?.userId,
-          });
+            return `Working memory ${mode === "replace" ? "replaced" : "updated (appended)"} successfully.`;
+          },
+        }),
+      );
 
-          // Update root span to indicate cleared state
-          if (oc?.traceContext) {
-            const rootSpan = oc.traceContext.getRootSpan();
-            rootSpan.setAttribute("agent.workingMemory.finalContent", "");
-            rootSpan.setAttribute("agent.workingMemory.lastUpdateTime", new Date().toISOString());
-          }
+      // Clear Working Memory tool (optional, might not always be needed)
+      tools.push(
+        createTool({
+          name: "clear_working_memory",
+          description: "Clear the working memory content",
+          parameters: z.object({}),
+          execute: async (_, oc) => {
+            await memory.clearWorkingMemory({
+              conversationId: resolvedMemory.conversationId,
+              userId: resolvedMemory.userId,
+            });
 
-          return "Working memory cleared.";
-        },
-      }),
-    );
+            // Update root span to indicate cleared state
+            if (oc?.traceContext) {
+              const rootSpan = oc.traceContext.getRootSpan();
+              rootSpan.setAttribute("agent.workingMemory.finalContent", "");
+              rootSpan.setAttribute("agent.workingMemory.lastUpdateTime", new Date().toISOString());
+            }
+
+            return "Working memory cleared.";
+          },
+        }),
+      );
+    }
 
     return tools;
   }

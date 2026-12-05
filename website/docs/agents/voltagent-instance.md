@@ -28,7 +28,7 @@ new VoltAgent({
 ## What VoltAgent Manages
 
 - Registers agents and workflows for API access and observability.
-- Applies global defaults (logger, observability, memory).
+- Applies global defaults (logger, observability, memory, conversation persistence).
 - Boots HTTP or serverless providers.
 - Registers triggers, MCP servers, and A2A servers.
 - Coordinates graceful shutdown for servers and telemetry.
@@ -57,7 +57,7 @@ app.registerTriggers(triggers);
 
 ## Memory Defaults
 
-Set default memory once at the VoltAgent entrypoint. Defaults apply only when an agent or workflow does not specify `memory`. An explicit `memory: false` on an agent disables memory entirely.
+Set default memory once at the VoltAgent entrypoint. Defaults apply only when an agent or workflow does not specify `memory`. Omitting `memory` does not disable it; it still resolves to configured defaults (or built-in in-memory). An explicit `memory: false` on an agent disables memory entirely.
 
 ```ts
 import { Memory, VoltAgent } from "@voltagent/core";
@@ -84,6 +84,29 @@ new VoltAgent({
 - Workflows: workflow `memory` > `workflowMemory` > `memory` > built-in in-memory
 
 See [Memory Overview](/docs/agents/memory/overview) for adapter options.
+
+## Conversation Persistence Defaults
+
+Set a default persistence strategy for agents that do not explicitly define `conversationPersistence`.
+
+```ts
+new VoltAgent({
+  agents: { assistant },
+  agentConversationPersistence: {
+    mode: "step", // default
+    debounceMs: 200, // default
+    flushOnToolResult: true, // default
+  },
+});
+```
+
+**Precedence**
+
+- Per-call `options.memory.options.conversationPersistence` (preferred)
+- Per-call `options.conversationPersistence` (deprecated)
+- Agent `conversationPersistence`
+- VoltAgent `agentConversationPersistence`
+- Built-in defaults (`mode: "step"`, `debounceMs: 200`, `flushOnToolResult: true`)
 
 ## Observability and Logging
 

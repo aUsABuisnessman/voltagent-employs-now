@@ -12,11 +12,18 @@ import {
   WorkflowExecutionRequestSchema as ZodWorkflowExecutionRequestSchema,
   WorkflowExecutionResponseSchema as ZodWorkflowExecutionResponseSchema,
   WorkflowListSchema as ZodWorkflowListSchema,
+  WorkflowReplayRequestSchema as ZodWorkflowReplayRequestSchema,
+  WorkflowReplayResponseSchema as ZodWorkflowReplayResponseSchema,
   WorkflowResponseSchema as ZodWorkflowResponseSchema,
   WorkflowResumeRequestSchema as ZodWorkflowResumeRequestSchema,
   WorkflowResumeResponseSchema as ZodWorkflowResumeResponseSchema,
   WorkflowSuspendRequestSchema as ZodWorkflowSuspendRequestSchema,
   WorkflowSuspendResponseSchema as ZodWorkflowSuspendResponseSchema,
+  WorkspaceFileListSchema as ZodWorkspaceFileListSchema,
+  WorkspaceInfoSchema as ZodWorkspaceInfoSchema,
+  WorkspaceReadFileSchema as ZodWorkspaceReadFileSchema,
+  WorkspaceSkillListSchema as ZodWorkspaceSkillListSchema,
+  WorkspaceSkillSchema as ZodWorkspaceSkillSchema,
 } from "@voltagent/server-core";
 import { t } from "elysia";
 import { zodToTypeBox } from "./utils/zod-adapter";
@@ -39,6 +46,13 @@ export const TextResponseSchema = zodToTypeBox(ZodTextResponseSchema);
 export const ObjectRequestSchema = zodToTypeBox(ZodObjectRequestSchema);
 export const ObjectResponseSchema = zodToTypeBox(ZodObjectResponseSchema);
 
+// Workspace schemas
+export const WorkspaceInfoSchema = zodToTypeBox(ZodWorkspaceInfoSchema);
+export const WorkspaceFileListSchema = zodToTypeBox(ZodWorkspaceFileListSchema);
+export const WorkspaceReadFileSchema = zodToTypeBox(ZodWorkspaceReadFileSchema);
+export const WorkspaceSkillListSchema = zodToTypeBox(ZodWorkspaceSkillListSchema);
+export const WorkspaceSkillSchema = zodToTypeBox(ZodWorkspaceSkillSchema);
+
 // Workflow schemas
 export const WorkflowResponseSchema = zodToTypeBox(ZodWorkflowResponseSchema);
 export const WorkflowListSchema = zodToTypeBox(ZodWorkflowListSchema);
@@ -50,6 +64,8 @@ export const WorkflowCancelRequestSchema = zodToTypeBox(ZodWorkflowCancelRequest
 export const WorkflowCancelResponseSchema = zodToTypeBox(ZodWorkflowCancelResponseSchema);
 export const WorkflowResumeRequestSchema = zodToTypeBox(ZodWorkflowResumeRequestSchema);
 export const WorkflowResumeResponseSchema = zodToTypeBox(ZodWorkflowResumeResponseSchema);
+export const WorkflowReplayRequestSchema = zodToTypeBox(ZodWorkflowReplayRequestSchema);
+export const WorkflowReplayResponseSchema = zodToTypeBox(ZodWorkflowReplayResponseSchema);
 
 // Update schemas
 export const UpdateCheckResponseSchema = t.Object({

@@ -141,13 +141,26 @@ export class MemoryManager {
               context.input ?? messageWithMetadata,
               "Conversation",
             );
-            await this.conversationMemory?.createConversation({
-              id: conversationId,
-              userId: userId,
-              resourceId: this.resourceId,
-              title,
-              metadata: {},
-            });
+            try {
+              await this.conversationMemory?.createConversation({
+                id: conversationId,
+                userId: userId,
+                resourceId: this.resourceId,
+                title,
+                metadata: {},
+              });
+            } catch (createError) {
+              if (this.isConversationAlreadyExistsError(createError)) {
+                context.logger.debug(
+                  "[Memory] Conversation already exists (race condition handled)",
+                  {
+                    conversationId,
+                  },
+                );
+              } else {
+                throw createError;
+              }
+            }
           }
 
           // Add message to conversation using Memory V2's saveMessageWithContext
@@ -193,27 +206,107 @@ export class MemoryManager {
   }
 
   private applyOperationMetadata(message: UIMessage, context: OperationContext): UIMessage {
-    const operationId = context.operationId;
-    if (!operationId) {
-      return message;
-    }
-
     const existingMetadata =
       typeof message.metadata === "object" && message.metadata !== null
         ? (message.metadata as Record<string, unknown>)
         : undefined;
 
-    if (existingMetadata?.operationId === operationId) {
+    const nextMetadata: Record<string, unknown> = { ...(existingMetadata ?? {}) };
+    let changed = false;
+
+    const operationId = context.operationId;
+    if (operationId && nextMetadata.operationId !== operationId) {
+      nextMetadata.operationId = operationId;
+      changed = true;
+    }
+
+    const delegationMetadata = this.resolveDelegationMetadata(context);
+    if (delegationMetadata?.parentAgentId && nextMetadata.parentAgentId === undefined) {
+      nextMetadata.parentAgentId = delegationMetadata.parentAgentId;
+      changed = true;
+    }
+    if (delegationMetadata?.subAgentId && nextMetadata.subAgentId === undefined) {
+      nextMetadata.subAgentId = delegationMetadata.subAgentId;
+      changed = true;
+    }
+    if (delegationMetadata?.subAgentName && nextMetadata.subAgentName === undefined) {
+      nextMetadata.subAgentName = delegationMetadata.subAgentName;
+      changed = true;
+    }
+
+    if (!changed) {
       return message;
     }
 
     return {
       ...message,
-      metadata: {
-        ...(existingMetadata ?? {}),
-        operationId,
-      },
+      metadata: nextMetadata,
     };
+  }
+
+  private resolveDelegationMetadata(
+    context: OperationContext,
+  ): { parentAgentId: string; subAgentId?: string; subAgentName?: string } | undefined {
+    if (!context.parentAgentId) {
+      return undefined;
+    }
+
+    let subAgentId: string | undefined;
+    let subAgentName: string | undefined;
+
+    for (const value of context.systemContext.values()) {
+      if (!value || typeof value !== "object" || Array.isArray(value)) {
+        continue;
+      }
+
+      const record = value as Record<string, unknown>;
+      if (typeof record.agentId === "string" && record.agentId.trim().length > 0) {
+        subAgentId = record.agentId;
+      }
+      if (typeof record.agentName === "string" && record.agentName.trim().length > 0) {
+        subAgentName = record.agentName;
+      }
+
+      if (subAgentId || subAgentName) {
+        break;
+      }
+    }
+
+    return {
+      parentAgentId: context.parentAgentId,
+      ...(subAgentId ? { subAgentId } : {}),
+      ...(subAgentName ? { subAgentName } : {}),
+    };
+  }
+
+  private filterDelegatedSubAgentMessages(
+    messages: UIMessage<{ createdAt: Date }>[],
+  ): UIMessage<{ createdAt: Date }>[] {
+    return messages.filter((message) => {
+      const metadata =
+        typeof message.metadata === "object" && message.metadata !== null
+          ? (message.metadata as Record<string, unknown>)
+          : undefined;
+      if (!metadata) {
+        return true;
+      }
+
+      const subAgentId =
+        typeof metadata.subAgentId === "string" && metadata.subAgentId.trim().length > 0
+          ? metadata.subAgentId
+          : undefined;
+      const parentAgentId =
+        typeof metadata.parentAgentId === "string" && metadata.parentAgentId.trim().length > 0
+          ? metadata.parentAgentId
+          : undefined;
+
+      // Keep non-delegated records and delegated records from the current agent itself.
+      if (!subAgentId || !parentAgentId) {
+        return true;
+      }
+
+      return subAgentId === this.resourceId;
+    });
   }
 
   async saveConversationSteps(
@@ -242,6 +335,17 @@ export class MemoryManager {
 
     try {
       await trace.withSpan(span, async () => {
+        const ensuredConversation = await this.ensureConversationExists(
+          context,
+          userId,
+          conversationId,
+          context.input,
+        );
+        if (!ensuredConversation) {
+          throw new Error(
+            `Failed to ensure conversation exists before step persistence for conversation ${conversationId}`,
+          );
+        }
         await this.conversationMemory?.saveConversationSteps?.(steps);
       });
       trace.endChildSpan(span, "completed", {
@@ -325,6 +429,8 @@ export class MemoryManager {
         }
       }
 
+      messages = this.filterDelegatedSubAgentMessages(messages);
+
       // Log successful memory operation - PRESERVED
       memoryLogger.debug(`[Memory] Read successful (${messages.length} records)`, {
         event: LogEvents.MEMORY_OPERATION_COMPLETED,
@@ -377,13 +483,17 @@ export class MemoryManager {
         context, // Pass OperationContext to Memory
       );
 
-      memoryLogger.debug(`[Memory] Search successful (${messages.length} records)`, {
+      const filteredMessages = this.filterDelegatedSubAgentMessages(
+        messages as UIMessage<{ createdAt: Date }>[],
+      );
+
+      memoryLogger.debug(`[Memory] Search successful (${filteredMessages.length} records)`, {
         event: LogEvents.MEMORY_OPERATION_COMPLETED,
         operation: "search",
-        messages: messages.length,
+        messages: filteredMessages.length,
       });
 
-      return messages;
+      return filteredMessages;
     } catch (error) {
       memoryLogger.error(
         `Memory search failed: ${error instanceof Error ? error.message : "Unknown error"}`,
@@ -457,6 +567,9 @@ export class MemoryManager {
     userId?: string,
     conversationIdParam?: string,
     contextLimit = 10,
+    options?: {
+      persistInput?: boolean;
+    },
   ): Promise<{ messages: UIMessage<{ createdAt: Date }>[]; conversationId: string }> {
     // Use the provided conversationId or generate a new one
     const conversationId = conversationIdParam || randomUUID();
@@ -485,6 +598,8 @@ export class MemoryManager {
         context, // Pass OperationContext to Memory
       )) as UIMessage<{ createdAt: Date }>[];
 
+      messages = this.filterDelegatedSubAgentMessages(messages);
+
       context.logger.debug(
         `[Memory] Fetched messages from memory. Message Count: ${messages.length}`,
         {
@@ -498,7 +613,9 @@ export class MemoryManager {
       // Continue with empty messages, but don't fail the operation
     }
 
-    this.handleSequentialBackgroundOperations(context, input, userId, conversationId);
+    if (options?.persistInput !== false) {
+      this.handleSequentialBackgroundOperations(context, input, userId, conversationId);
+    }
 
     return { messages, conversationId };
   }
@@ -522,7 +639,17 @@ export class MemoryManager {
       operation: async () => {
         try {
           // First ensure conversation exists
-          await this.ensureConversationExists(context, userId, conversationId, input);
+          const ensuredConversation = await this.ensureConversationExists(
+            context,
+            userId,
+            conversationId,
+            input,
+          );
+          if (!ensuredConversation) {
+            throw new Error(
+              `Failed to ensure conversation exists before input persistence for conversation ${conversationId}`,
+            );
+          }
 
           // Then save current input
           await this.saveCurrentInput(context, input, userId, conversationId);
@@ -571,8 +698,10 @@ export class MemoryManager {
         return title.trim();
       }
     } catch (error) {
-      context.logger.debug("[Memory] Failed to generate conversation title", {
+      context.logger.warn("[Memory] Failed to generate conversation title", {
         error: safeStringify(error),
+        message: error instanceof Error ? error.message : undefined,
+        hint: "If your title generation model does not support temperature, set generateTitle.temperature to null.",
       });
     }
 
@@ -583,13 +712,36 @@ export class MemoryManager {
    * Ensure conversation exists (background task)
    * PRESERVED FROM ORIGINAL
    */
+  private isConversationAlreadyExistsError(error: unknown): boolean {
+    if (!error || typeof error !== "object") {
+      return false;
+    }
+
+    const record = error as Record<string, unknown>;
+    const code = typeof record.code === "string" ? record.code : "";
+    const duplicateCodes = new Set([
+      "CONVERSATION_ALREADY_EXISTS",
+      "23505", // PostgreSQL unique violation
+      "SQLITE_CONSTRAINT_PRIMARYKEY",
+      "SQLITE_CONSTRAINT_UNIQUE",
+      "SQLITE_CONSTRAINT",
+    ]);
+
+    if (duplicateCodes.has(code)) {
+      return true;
+    }
+
+    const message = typeof record.message === "string" ? record.message.toLowerCase() : "";
+    return message.includes("already exists") || message.includes("duplicate");
+  }
+
   private async ensureConversationExists(
     context: OperationContext,
     userId: string,
     conversationId: string,
     input?: OperationContext["input"] | UIMessage,
-  ): Promise<void> {
-    if (!this.conversationMemory) return;
+  ): Promise<boolean> {
+    if (!this.conversationMemory) return false;
 
     try {
       const existingConversation = await this.conversationMemory.getConversation(conversationId);
@@ -607,9 +759,9 @@ export class MemoryManager {
           context.logger.debug("[Memory] Created new conversation", {
             title,
           });
-        } catch (createError: any) {
+        } catch (createError: unknown) {
           // If conversation already exists (race condition), that's fine - our goal is achieved
-          if (createError.code === "CONVERSATION_ALREADY_EXISTS") {
+          if (this.isConversationAlreadyExistsError(createError)) {
             context.logger.debug("[Memory] Conversation already exists (race condition handled)", {
               conversationId,
             });
@@ -625,10 +777,12 @@ export class MemoryManager {
         await this.conversationMemory.updateConversation(conversationId, {});
         context.logger.trace("[Memory] Updated conversation");
       }
+      return true;
     } catch (error) {
       context.logger.error("[Memory] Failed to ensure conversation exists", {
         error,
       });
+      return false;
     }
   }
 
@@ -724,14 +878,16 @@ export class MemoryManager {
   /**
    * Replace the Memory instance used for this manager.
    */
-  setMemory(memory: Memory | false): void {
+  setMemory(memory: Memory | false, titleGenerator?: ConversationTitleGenerator): void {
     if (memory === false) {
       this.conversationMemory = undefined;
+      this.titleGenerator = undefined;
       return;
     }
 
     if (memory instanceof Memory) {
       this.conversationMemory = memory;
+      this.titleGenerator = titleGenerator;
     }
   }
 
@@ -769,10 +925,7 @@ export class MemoryManager {
   /**
    * Clear working memory
    */
-  async clearWorkingMemory(params: {
-    conversationId?: string;
-    userId?: string;
-  }): Promise<void> {
+  async clearWorkingMemory(params: { conversationId?: string; userId?: string }): Promise<void> {
     if (!this.conversationMemory) {
       return;
     }

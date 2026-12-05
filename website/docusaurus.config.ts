@@ -43,7 +43,7 @@ const config: Config = {
       "classic",
       {
         docs: {
-          routeBasePath: "/docs",
+          routeBasePath: "docs",
           breadcrumbs: false,
           sidebarCollapsed: false,
           sidebarPath: "./sidebars.ts",
@@ -166,7 +166,6 @@ const config: Config = {
     "./plugins/fetch-tweets.js",
     "./plugins/clarity/index.js",
     "./plugins/ahrefs/index.js",
-    "./plugins/new-year-modal/index.js",
     [
       "@docusaurus/plugin-client-redirects",
       {
@@ -465,10 +464,6 @@ const config: Config = {
             from: "/showcase/999-dev-ai-teammate/",
           },
           {
-            to: "/",
-            from: "/pricing/",
-          },
-          {
             to: "/recipes-and-guides/",
             from: "/recipes/",
           },
@@ -503,6 +498,23 @@ const config: Config = {
           {
             to: "/docs/getting-started/providers-models/",
             from: "/docs/providers/contributing/",
+          },
+          // Redirect old getting-started file paths to explicit slugs
+          {
+            to: "/docs/quick-start/",
+            from: "/docs/getting-started/quick-start/",
+          },
+          {
+            to: "/docs/manual-setup/",
+            from: "/docs/getting-started/manual-setup/",
+          },
+          {
+            to: "/docs/overview/",
+            from: "/docs/getting-started/overview/",
+          },
+          {
+            to: "/docs/ai-assistants/",
+            from: "/docs/getting-started/ai-assistants/",
           },
           {
             to: "/docs/agents/voltagent-instance/",
@@ -663,6 +675,11 @@ const config: Config = {
         {
           to: "/mcp",
           label: "MCP",
+          position: "left",
+        },
+        {
+          to: "/pricing",
+          label: "Pricing",
           position: "left",
         },
       ],

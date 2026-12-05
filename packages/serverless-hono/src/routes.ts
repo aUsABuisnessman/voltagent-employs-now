@@ -33,10 +33,13 @@ import {
   type TriggerHttpRequestContext,
   UPDATE_ROUTES,
   WORKFLOW_ROUTES,
+  createWorkflowControlRequestBody,
   executeA2ARequest,
   executeTriggerHandler,
   getConversationMessagesHandler,
   getConversationStepsHandler,
+  handleAttachWorkflowStream,
+  handleCancelWorkflow,
   handleChatStream,
   handleCheckUpdates,
   handleCloneMemoryConversation,
@@ -49,6 +52,8 @@ import {
   handleGenerateText,
   handleGetAgent,
   handleGetAgentHistory,
+  handleGetAgentWorkspaceInfo,
+  handleGetAgentWorkspaceSkill,
   handleGetAgents,
   handleGetLogs,
   handleGetMemoryConversation,
@@ -57,10 +62,14 @@ import {
   handleGetWorkflowState,
   handleGetWorkflows,
   handleInstallUpdates,
+  handleListAgentWorkspaceFiles,
+  handleListAgentWorkspaceSkills,
   handleListMemoryConversationMessages,
   handleListMemoryConversations,
   handleListTools,
   handleListWorkflowRuns,
+  handleReadAgentWorkspaceFile,
+  handleReplayWorkflow,
   handleResumeChatStream,
   handleResumeWorkflow,
   handleSaveMemoryMessages,
@@ -133,7 +142,11 @@ function extractHeaders(
   headers: Headers | NodeJS.Dict<string | string[] | undefined>,
 ): Record<string, string> {
   if (headers instanceof Headers) {
-    return Object.fromEntries(headers.entries());
+    const result: Record<string, string> = {};
+    headers.forEach((value, key) => {
+      result[key] = value;
+    });
+    return result;
   }
 
   const result: Record<string, string> = {};
@@ -288,6 +301,7 @@ export function registerAgentRoutes(app: Hono, deps: ServerProviderDeps, logger:
       deps,
       logger,
       signal,
+      c.req.raw.headers,
     );
     return c.json(response, response.success ? 200 : 500);
   });
@@ -306,6 +320,7 @@ export function registerAgentRoutes(app: Hono, deps: ServerProviderDeps, logger:
       deps,
       logger,
       signal,
+      c.req.raw.headers,
     );
     return response;
   });
@@ -324,6 +339,7 @@ export function registerAgentRoutes(app: Hono, deps: ServerProviderDeps, logger:
       deps,
       logger,
       signal,
+      c.req.raw.headers,
     );
   });
 
@@ -354,6 +370,7 @@ export function registerAgentRoutes(app: Hono, deps: ServerProviderDeps, logger:
       deps,
       logger,
       signal,
+      c.req.raw.headers,
     );
     return c.json(response, response.success ? 200 : 500);
   });
@@ -372,6 +389,7 @@ export function registerAgentRoutes(app: Hono, deps: ServerProviderDeps, logger:
       deps,
       logger,
       signal,
+      c.req.raw.headers,
     );
   });
 
@@ -381,6 +399,47 @@ export function registerAgentRoutes(app: Hono, deps: ServerProviderDeps, logger:
     const limit = Number.parseInt(c.req.query("limit") || "10", 10);
     const response = await handleGetAgentHistory(agentId, page, limit, deps, logger);
     return c.json(response, response.success ? 200 : 500);
+  });
+
+  app.get(AGENT_ROUTES.getWorkspace.path, async (c) => {
+    const agentId = c.req.param("id");
+    const response = await handleGetAgentWorkspaceInfo(agentId, deps, logger);
+    return c.json(response, response.success ? 200 : response.httpStatus || 500);
+  });
+
+  app.get(AGENT_ROUTES.listWorkspaceFiles.path, async (c) => {
+    const agentId = c.req.param("id");
+    const path = c.req.query("path") || undefined;
+    const response = await handleListAgentWorkspaceFiles(agentId, { path }, deps, logger);
+    return c.json(response, response.success ? 200 : response.httpStatus || 500);
+  });
+
+  app.get(AGENT_ROUTES.readWorkspaceFile.path, async (c) => {
+    const agentId = c.req.param("id");
+    const path = c.req.query("path") || undefined;
+    const offset = c.req.query("offset");
+    const limit = c.req.query("limit");
+    const response = await handleReadAgentWorkspaceFile(
+      agentId,
+      { path, offset, limit },
+      deps,
+      logger,
+    );
+    return c.json(response, response.success ? 200 : response.httpStatus || 500);
+  });
+
+  app.get(AGENT_ROUTES.listWorkspaceSkills.path, async (c) => {
+    const agentId = c.req.param("id");
+    const refresh = c.req.query("refresh");
+    const response = await handleListAgentWorkspaceSkills(agentId, { refresh }, deps, logger);
+    return c.json(response, response.success ? 200 : response.httpStatus || 500);
+  });
+
+  app.get(AGENT_ROUTES.getWorkspaceSkill.path, async (c) => {
+    const agentId = c.req.param("id");
+    const skillId = c.req.param("skillId");
+    const response = await handleGetAgentWorkspaceSkill(agentId, skillId, deps, logger);
+    return c.json(response, response.success ? 200 : response.httpStatus || 500);
   });
 }
 
@@ -438,14 +497,72 @@ export function registerWorkflowRoutes(app: Hono, deps: ServerProviderDeps, logg
     });
   });
 
+  app.get(WORKFLOW_ROUTES.attachWorkflowStream.path, async (c) => {
+    const workflowId = c.req.param("id");
+    const executionId = c.req.param("executionId");
+    const query = c.req.query();
+    const lastEventId = c.req.header("last-event-id");
+
+    const response = await handleAttachWorkflowStream(
+      workflowId,
+      executionId,
+      {
+        fromSequence: query.fromSequence,
+        lastEventId,
+      },
+      deps,
+      logger,
+    );
+
+    if (isErrorResponse(response)) {
+      const status: 404 | 409 | 500 =
+        response.httpStatus === 404 || response.httpStatus === 409 ? response.httpStatus : 500;
+      return c.json(response, status);
+    }
+
+    return c.body(response, 200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    });
+  });
+
   app.post(WORKFLOW_ROUTES.suspendWorkflow.path, async (c) => {
     const executionId = c.req.param("executionId");
-    const body = await readJsonBody(c, logger);
+    const body = createWorkflowControlRequestBody(await readJsonBody(c, logger), c.req.param("id"));
     if (!body) {
       return c.json({ success: false, error: "Invalid JSON body" }, 400);
     }
     const response = await handleSuspendWorkflow(executionId, body, deps, logger);
-    return c.json(response, response.success ? 200 : 500);
+    if (response.success) {
+      return c.json(response, 200);
+    }
+    const errorMessage = response.error || "";
+    const status = errorMessage.includes("not found")
+      ? 404
+      : errorMessage.includes("not supported") || errorMessage.includes("suspendable")
+        ? 400
+        : 500;
+    return c.json(response, status);
+  });
+
+  app.post(WORKFLOW_ROUTES.cancelWorkflow.path, async (c) => {
+    const executionId = c.req.param("executionId");
+    const body = createWorkflowControlRequestBody(await readJsonBody(c, logger), c.req.param("id"));
+    if (!body) {
+      return c.json({ success: false, error: "Invalid JSON body" }, 400);
+    }
+    const response = await handleCancelWorkflow(executionId, body, deps, logger);
+    if (response.success) {
+      return c.json(response, 200);
+    }
+    const errorMessage = response.error || "";
+    const status = errorMessage.includes("not found")
+      ? 404
+      : errorMessage.includes("not cancellable")
+        ? 409
+        : 500;
+    return c.json(response, status);
   });
 
   app.post(WORKFLOW_ROUTES.resumeWorkflow.path, async (c) => {
@@ -457,6 +574,17 @@ export function registerWorkflowRoutes(app: Hono, deps: ServerProviderDeps, logg
     }
     const response = await handleResumeWorkflow(workflowId, executionId, body, deps, logger);
     return c.json(response, response.success ? 200 : 500);
+  });
+
+  app.post(WORKFLOW_ROUTES.replayWorkflow.path, async (c) => {
+    const workflowId = c.req.param("id");
+    const executionId = c.req.param("executionId");
+    const body = await readJsonBody(c, logger);
+    if (!body) {
+      return c.json({ success: false, error: "Invalid JSON body" }, 400);
+    }
+    const response = await handleReplayWorkflow(workflowId, executionId, body, deps, logger);
+    return c.json(response, response.success ? 200 : (response.httpStatus ?? 500));
   });
 
   app.get(WORKFLOW_ROUTES.listWorkflowRuns.path, async (c) => {

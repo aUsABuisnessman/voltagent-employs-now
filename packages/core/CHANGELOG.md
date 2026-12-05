@@ -1,5 +1,1195 @@
 # @voltagent/core
 
+## 2.11.1
+
+### Patch Changes
+
+- [#1481](https://github.com/VoltAgent/voltagent/pull/1481) [`e481624`](https://github.com/VoltAgent/voltagent/commit/e4816249bf0843680ad4200cc33ea077ffcbd116) Thanks [@Arnavkar](https://github.com/Arnavkar)! - fix(core): upgrade the Amazon Bedrock and Google Vertex providers to their AI SDK v6 releases
+
+  `@ai-sdk/amazon-bedrock` and `@ai-sdk/google-vertex` move from `3.x` to `^4.0.0`. These upgrades move both providers from `@ai-sdk/provider-utils@3` to `@ai-sdk/provider-utils@4`, aligning them with core's AI SDK v6 dependencies.
+
+  Downstream impact, only for `amazon-bedrock/*` and `google-vertex/*` models:
+  - For Gemini models, if `GOOGLE_VERTEX_API_KEY` is set, Vertex now uses express mode and ignores `GOOGLE_VERTEX_PROJECT`, `GOOGLE_VERTEX_LOCATION` and `GOOGLE_APPLICATION_CREDENTIALS`. Unset it if you rely on project credentials.
+  - Bedrock clamps a `temperature` below `0` to `0` and above `1` to `1`, returning a warning in either case.
+
+  Known issue: Ollama remains on `ollama-ai-provider-v2@1.x`. Its upgrade is deferred until the upstream streamed-error-handling bug is fixed. We plan to bump it in a follow-up PR.
+
+## 2.11.0
+
+### Minor Changes
+
+- [#1423](https://github.com/VoltAgent/voltagent/pull/1423) [`316538a`](https://github.com/VoltAgent/voltagent/commit/316538a96860ee675931bbbf4f9dd1f6dec3937e) Thanks [@jiangjiang248](https://github.com/jiangjiang248)! - Allow custom workspace sandboxes to receive the original execute_command command and args by disabling toolkit command normalization. Fixes #1422.
+
+## 2.10.0
+
+### Minor Changes
+
+- [`9aedd49`](https://github.com/VoltAgent/voltagent/commit/9aedd4917795023a1ee17a29691f7a87865bdf2a) Thanks [@omeraplak](https://github.com/omeraplak)! - Add type-safe MCP annotations and metadata to tools and forward them through the MCP server adapter.
+
+### Patch Changes
+
+- [#1402](https://github.com/VoltAgent/voltagent/pull/1402) [`844939c`](https://github.com/VoltAgent/voltagent/commit/844939cd225ec21c9ba098ebdba748da24de97ec) Thanks [@Iams4kura](https://github.com/Iams4kura)! - Preserve JavaScript replacement tokens in simple template variable values.
+
+## 2.9.2
+
+### Patch Changes
+
+- [`d1dd2d9`](https://github.com/VoltAgent/voltagent/commit/d1dd2d9c4566beee0429d70e3fbb032c0351ceb6) Thanks [@omeraplak](https://github.com/omeraplak)! - Upgrade the official Model Context Protocol SDK to 1.30.0 and add stateless Streamable HTTP handling with `startHTTP`, `serverless`, and request-scoped streaming options.
+
+## 2.9.1
+
+### Patch Changes
+
+- [#1037](https://github.com/VoltAgent/voltagent/pull/1037) [`2067075`](https://github.com/VoltAgent/voltagent/commit/20670754e6822786848cf05cfa81c3ab28dd03d4) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: prevent delegated sub-agent messages from polluting supervisor memory context
+
+  When a supervisor delegated work via `delegate_task`, the sub-agent used the same `conversationId` and persisted its own delegated input/output into that shared thread. On later turns, supervisor memory reads could include those delegated sub-agent messages, which could lead to duplicate/phantom prompts in the parent conversation context.
+
+  ### Previous behavior
+  - Sub-agent delegated messages were persisted into the same conversation thread as the supervisor.
+  - Supervisor memory reads could load those delegated messages back into the parent prompt context.
+
+  ### New behavior
+  - Delegated sub-agent messages are tagged with sub-agent metadata (`subAgentId`, `subAgentName`, `parentAgentId`).
+  - Parent memory reads now filter delegated sub-agent records from supervisor conversation context.
+  - `conversationId` behavior remains shared (no child/derived conversation IDs introduced).
+
+  This keeps supervisor context clean in multi-turn handoff flows while preserving delegated records with metadata for observability/debugging.
+
+## 2.9.0
+
+### Minor Changes
+
+- [#1372](https://github.com/VoltAgent/voltagent/pull/1372) [`4a3100b`](https://github.com/VoltAgent/voltagent/commit/4a3100b1999459f5b9b722f14516539aaaa96a5d) Thanks [@omeraplak](https://github.com/omeraplak)! - Expose AI SDK usage semantics in agent `onEnd` outputs: `usage` now represents final-step usage, `totalUsage` represents aggregate usage across all steps, and `steps` is included when available.
+
+## 2.8.1
+
+### Patch Changes
+
+- [#1366](https://github.com/VoltAgent/voltagent/pull/1366) [`6b26a8f`](https://github.com/VoltAgent/voltagent/commit/6b26a8fbfc6d648b129b3043fc7e76fe68bd064a) Thanks [@omeraplak](https://github.com/omeraplak)! - Use aggregate finish usage consistently across providers.
+
+- [#1362](https://github.com/VoltAgent/voltagent/pull/1362) [`9dc0314`](https://github.com/VoltAgent/voltagent/commit/9dc0314cbc71fb035cf8d71e41d243680ae43c38) Thanks [@VihaanAgarwal](https://github.com/VihaanAgarwal)! - Fixed workflow `state.input` being overwritten with the final output once a workflow finished. `finish()` reassigned the stored input to the current data, so reading `state.input` after completion returned the final result instead of the initial input it documents. The initial input is now preserved through completion; `state.data` still reflects the final value.
+
+## 2.8.0
+
+### Minor Changes
+
+- [#1347](https://github.com/VoltAgent/voltagent/pull/1347) [`e108ba7`](https://github.com/VoltAgent/voltagent/commit/e108ba7a1acda153eb4c4d59e7800f03fa4b261a) Thanks [@omeraplak](https://github.com/omeraplak)! - Add parallel input guardrails for `streamText` so async input checks can run while the model starts, buffer streamed output until they pass, and replace blocked streams without persisting generated assistant output.
+
+  UI streams produced with `toUIMessageStreamResponse()` or consumed by AI SDK `useChat` receive a `data-input-guardrail-blocked` event before the replacement assistant text, so UIs can translate the block state without string-matching the fallback message:
+
+  ```tsx
+  const blocked =
+    message.role === "assistant" &&
+    message.parts?.some((part) => part.type === "data-input-guardrail-blocked");
+  ```
+
+## 2.7.7
+
+### Patch Changes
+
+- [#1337](https://github.com/VoltAgent/voltagent/pull/1337) [`685f8e4`](https://github.com/VoltAgent/voltagent/commit/685f8e4e7d484c712e35814c21e3f682afab2a1b) Thanks [@omeraplak](https://github.com/omeraplak)! - Sanitize tool call inputs before model replay so malformed or non-object values cannot break provider history conversion.
+
+## 2.7.6
+
+### Patch Changes
+
+- [#1334](https://github.com/VoltAgent/voltagent/pull/1334) [`a1b4427`](https://github.com/VoltAgent/voltagent/commit/a1b44273b06deba50379a6f8f8a06347439a525f) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: prevent unhandled rejections when aborting `Agent.streamText()` streams
+
+  ## The Problem
+
+  `Agent.streamText()` eagerly read the AI SDK result getters for `text`, `usage`, and `finishReason` while constructing VoltAgent's wrapped result. In AI SDK v6 these fields are lazy promises, so reading them early could materialize promises that the caller never consumes.
+
+  When a caller only consumed the UI/full stream and aborted the run, those unconsumed promises could reject globally as `unhandledRejection` events.
+
+  ## The Solution
+
+  VoltAgent now preserves the lazy getter behavior for `text`, `usage`, and `finishReason`. The sanitized text promise is also created only when `result.text` is accessed.
+
+  ## Impact
+  - Aborting a consumed `streamText()` stream no longer emits unhandled rejections for unconsumed result fields
+  - Callers using only `toUIMessageStream()`, `toUIMessageStreamResponse()`, `fullStream`, or `textStream` do not need to attach defensive `.catch()` handlers to `text`, `usage`, or `finishReason`
+  - Matches AI SDK v6's lazy stream result contract more closely
+
+## 2.7.5
+
+### Patch Changes
+
+- [#1283](https://github.com/VoltAgent/voltagent/pull/1283) [`23cc35a`](https://github.com/VoltAgent/voltagent/commit/23cc35a01b92f032cbc765c0f1ab2ab31dfb35c8) Thanks [@truffle-dev](https://github.com/truffle-dev)! - Honor the provider's `Retry-After` header on retried model calls. The retry loop in `executeWithModelFallback` previously always used local exponential backoff capped at 10 seconds, regardless of what the server asked for; this caused concurrent agents under shared 429/503 contention to converge their retry windows. The delay now uses `Retry-After` (delta-seconds or HTTP-date, RFC 7231) as a floor, keeps the exponential floor as a backpressure baseline, and caps at 5 minutes for safety.
+
+## 2.7.4
+
+### Patch Changes
+
+- [#1255](https://github.com/VoltAgent/voltagent/pull/1255) [`97226de`](https://github.com/VoltAgent/voltagent/commit/97226dee981d47c5002727d07a878539c43483bf) Thanks [@omeraplak](https://github.com/omeraplak)! - Add a VoltOps observability trace list API for loading persisted traces with project keys.
+
+- [#1257](https://github.com/VoltAgent/voltagent/pull/1257) [`faeb4ff`](https://github.com/VoltAgent/voltagent/commit/faeb4ffa5fb8dbc86489403c3eabb976750f77ea) Thanks [@omeraplak](https://github.com/omeraplak)! - Fix workspace search auto-index retry behavior for tenant-aware filesystems that require operation context.
+
+## 2.7.3
+
+### Patch Changes
+
+- [#1249](https://github.com/VoltAgent/voltagent/pull/1249) [`b4cb089`](https://github.com/VoltAgent/voltagent/commit/b4cb089e2405316c3a999ae845e33b1d99d0398c) Thanks [@omeraplak](https://github.com/omeraplak)! - fix(core): allow disabling conversation title temperature
+
+  Conversation title generation now keeps the existing default `temperature: 0`, while allowing `generateTitle.temperature: null` to omit the parameter for reasoning models that do not support temperature. Unsupported temperature warnings are surfaced at warn level with guidance, and title generation failures are logged at warn level instead of debug.
+
+- [#1248](https://github.com/VoltAgent/voltagent/pull/1248) [`69b78fd`](https://github.com/VoltAgent/voltagent/commit/69b78fd881b39a3f0251a19ea4331d6abdee6309) Thanks [@omeraplak](https://github.com/omeraplak)! - Fix conversation title generation when memory is supplied globally to VoltAgent.
+
+- [#1245](https://github.com/VoltAgent/voltagent/pull/1245) [`99c201b`](https://github.com/VoltAgent/voltagent/commit/99c201b18ee1bb32012dd0d1ca85803fa31b920c) Thanks [@omeraplak](https://github.com/omeraplak)! - Register agents synchronously during VoltAgent construction so getAgent and getAgents can return agents with global defaults before ready resolves.
+
+## 2.7.2
+
+### Patch Changes
+
+- [#1228](https://github.com/VoltAgent/voltagent/pull/1228) [`ba8d7e0`](https://github.com/VoltAgent/voltagent/commit/ba8d7e07e0388d2539f77feb8e96fc6ab14064ce) Thanks [@omeraplak](https://github.com/omeraplak)! - Apply VoltAgent global workspace defaults to agents that are constructed before registration.
+
+## 2.7.1
+
+### Patch Changes
+
+- [#1218](https://github.com/VoltAgent/voltagent/pull/1218) [`4860832`](https://github.com/VoltAgent/voltagent/commit/48608321ec9a67a6bb0cc93ec93681eab51de9d0) Thanks [@omeraplak](https://github.com/omeraplak)! - feat(agent): expose request headers to dynamic agent configuration
+
+  Dynamic `instructions`, `model`, and `tools` functions now receive a `headers` map in
+  `DynamicValueOptions` when an agent is called through the built-in HTTP endpoints. This makes it
+  possible to configure tenant-aware models and request-scoped tools from headers such as
+  `authorization`, `x-tenant-id`, or `x-user-id` without manually copying them into
+  `options.context`.
+
+  Header names are normalized to lowercase:
+
+  ```ts
+  const agent = new Agent({
+    name: "Tenant Agent",
+    instructions: "You are a tenant-aware assistant.",
+    model: ({ headers }) => {
+      return headers?.["x-tenant-id"] === "enterprise" ? "openai/gpt-4o" : "openai/gpt-4o-mini";
+    },
+    tools: ({ headers }) => {
+      return headers?.authorization ? [createTenantTool(headers.authorization)] : [];
+    },
+  });
+  ```
+
+  For direct in-process calls, pass `requestHeaders`:
+
+  ```ts
+  await agent.generateText("Hello", {
+    requestHeaders: {
+      authorization: "Bearer token",
+      "x-tenant-id": "tenant-1",
+    },
+  });
+  ```
+
+  Fixes #1201
+
+- [#1202](https://github.com/VoltAgent/voltagent/pull/1202) [`71c9f84`](https://github.com/VoltAgent/voltagent/commit/71c9f84a9f58b591c453900c7c0a4eda53a08196) Thanks [@KeWang0622](https://github.com/KeWang0622)! - fix(core): forward providerMetadata on tool-result and tool-error stream chunks
+
+  Google Vertex thinking models attach `providerMetadata` (containing `thoughtSignature`) to
+  tool-output stream events. The `tool-result` → `tool-output-available` and `tool-error` →
+  `tool-output-error` conversions in `convertFullStreamChunkToUIMessageStream` were not forwarding
+  this field, causing the AI SDK's UI message stream schema validation to reject the chunk as
+  having unrecognized keys. This broke all tool calls when using `@ai-sdk/google-vertex` with
+  thinking models (e.g. `gemini-3-flash-preview`).
+
+  Fixes #1195
+
+## 2.7.0
+
+### Minor Changes
+
+- [#1192](https://github.com/VoltAgent/voltagent/pull/1192) [`0dc2935`](https://github.com/VoltAgent/voltagent/commit/0dc2935772b62ec63f2a03b7bbe03c8619a37f89) Thanks [@ravyg](https://github.com/ravyg)! - feat(core): add `prepareStep` to AgentOptions for per-step tool control
+
+  Surfaces the AI SDK's `prepareStep` callback as a top-level `AgentOptions` property so users can set a default step preparation callback at agent creation time. Per-call `prepareStep` in method options overrides the agent-level default.
+
+  This enables controlling tool availability, tool choice, and other step settings on a per-step basis without passing `prepareStep` on every call.
+
+## 2.6.14
+
+### Patch Changes
+
+- [#1183](https://github.com/VoltAgent/voltagent/pull/1183) [`b48f107`](https://github.com/VoltAgent/voltagent/commit/b48f1077e847bc1dc4d0d42966dee8e6a01ed444) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: persist selected assistant message metadata to memory
+
+  You can enable persisted assistant message metadata at the agent level or per request.
+
+  ```ts
+  const result = await agent.streamText("Hello", {
+    memory: {
+      userId: "user-1",
+      conversationId: "conv-1",
+      options: {
+        messageMetadataPersistence: {
+          usage: true,
+          finishReason: true,
+        },
+      },
+    },
+  });
+  ```
+
+  With this enabled, fetching messages from memory returns assistant `UIMessage.metadata`
+  with fields like `usage` and `finishReason`, not just stream-time metadata.
+
+  REST API requests can enable the same behavior with `options.memory.options`:
+
+  ```bash
+  curl -X POST http://localhost:3141/agents/assistant/text \
+    -H "Content-Type: application/json" \
+    -d '{
+      "input": "Hello",
+      "options": {
+        "memory": {
+          "userId": "user-1",
+          "conversationId": "conv-1",
+          "options": {
+            "messageMetadataPersistence": {
+              "usage": true,
+              "finishReason": true
+            }
+          }
+        }
+      }
+    }'
+  ```
+
+- [#1167](https://github.com/VoltAgent/voltagent/pull/1167) [`195155b`](https://github.com/VoltAgent/voltagent/commit/195155b734d2c2956b957ba6382f71b6e942e7a9) Thanks [@octo-patch](https://github.com/octo-patch)! - fix: use OpenAI-compatible adapter for MiniMax provider
+
+## 2.6.13
+
+### Patch Changes
+
+- [#1172](https://github.com/VoltAgent/voltagent/pull/1172) [`8cb2aa5`](https://github.com/VoltAgent/voltagent/commit/8cb2aa59016641deba0947adcb5a2e4d4970ce08) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: tighten prompt-context usage telemetry
+  - redact nested large binary fields when estimating prompt context usage
+  - preserve circular-reference detection when serializing nested prompt message content
+  - exclude runtime-only tool metadata from tool schema token estimates
+  - avoid emitting cached and reasoning token span attributes when their values are zero
+
+## 2.6.12
+
+### Patch Changes
+
+- [#1169](https://github.com/VoltAgent/voltagent/pull/1169) [`25b21d0`](https://github.com/VoltAgent/voltagent/commit/25b21d00fc74663a414eefabe35f7b4058ec9e71) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: add estimated prompt context telemetry for observability
+  - record estimated prompt-context breakdown for system instructions, conversation messages, and tool schemas on LLM spans
+  - expose cached and reasoning token usage on LLM spans for observability consumers
+  - add tests for prompt-context estimation helpers
+
+## 2.6.11
+
+### Patch Changes
+
+- [#1168](https://github.com/VoltAgent/voltagent/pull/1168) [`2075bd9`](https://github.com/VoltAgent/voltagent/commit/2075bd9884b5a7f59ca04cd1aaa213b0852aafc7) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: emit LLM judge token and provider cost telemetry on eval scorer spans
+
+  VoltAgent now records LLM judge model, token usage, cached tokens, reasoning tokens,
+  and provider-reported cost details on live eval scorer spans.
+
+  This makes scorer-side usage visible in observability backends and enables downstream
+  cost aggregation to distinguish agent costs from eval scorer costs.
+
+- [#1163](https://github.com/VoltAgent/voltagent/pull/1163) [`6f14c4d`](https://github.com/VoltAgent/voltagent/commit/6f14c4d0dcabe35feba7352e8a7b67d5280a61b9) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: preserve usage and provider cost metadata on structured output failures
+
+  When `generateText` receives a successful model response but structured output is not produced,
+  VoltAgent now keeps the resolved usage, finish reason, and provider metadata on the resulting
+  error path.
+
+  This preserves provider-reported cost data for observability spans and makes the same metadata
+  available to error hooks through `VoltAgentError.metadata`.
+
+## 2.6.10
+
+### Patch Changes
+
+- [#1155](https://github.com/VoltAgent/voltagent/pull/1155) [`52bda94`](https://github.com/VoltAgent/voltagent/commit/52bda94d948c9f42eb4d88db388bd4f44a59b3be) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: capture provider-reported OpenRouter costs in observability spans
+
+  ### What's Changed
+  - Forward OpenRouter provider-reported cost metadata to both LLM spans and root agent spans.
+  - Record `usage.cost` and `usage.cost_details.upstream_inference_*` attributes for downstream cost consumers.
+  - Document OpenRouter usage accounting and custom `onEnd` hook-based cost reporting in the observability docs.
+
+## 2.6.9
+
+### Patch Changes
+
+- [#1152](https://github.com/VoltAgent/voltagent/pull/1152) [`aa5c4d7`](https://github.com/VoltAgent/voltagent/commit/aa5c4d7e82a5d68bd3efa23b527d9b52b0ec3e83) Thanks [@omeraplak](https://github.com/omeraplak)! - Fix stale semantic-search results after `Memory.clearMessages()`.
+
+  Previously, `clearMessages()` removed conversation messages from storage but left vector
+  embeddings behind when a vector adapter was configured. This meant semantic search could
+  still return hits for cleared conversations even though the message history had been removed.
+
+  ## What Changed
+  - `Memory.clearMessages(userId, conversationId)` now deletes vector entries for that
+    conversation before clearing storage
+  - `Memory.clearMessages(userId)` now also deletes vector entries across all of the user's
+    conversations
+
+  ## Impact
+  - Cleared conversations no longer appear in semantic search results
+  - Message storage and vector storage stay in sync after cleanup
+
+## 2.6.8
+
+### Patch Changes
+
+- [#1146](https://github.com/VoltAgent/voltagent/pull/1146) [`c7b4c45`](https://github.com/VoltAgent/voltagent/commit/c7b4c453b7ddf2b25d8d536d8681fb9baaad9bd7) Thanks [@omeraplak](https://github.com/omeraplak)! - Improve structured-output error handling for `Agent.generateText` when models do not emit a final output (for example after tool-calling steps).
+  - Detect missing `result.output` immediately when `output` is requested and throw a descriptive `VoltAgentError` (`STRUCTURED_OUTPUT_NOT_GENERATED`) instead of surfacing a vague `AI_NoOutputGeneratedError` later.
+  - Include finish reason and step/tool metadata in the error for easier debugging.
+  - Add an unhandled-rejection hint in `VoltAgent` logs for missing structured outputs.
+
+## 2.6.7
+
+### Patch Changes
+
+- [#1141](https://github.com/VoltAgent/voltagent/pull/1141) [`faa5023`](https://github.com/VoltAgent/voltagent/commit/faa5023ae6983fe5cb165e0fed4ec89882422d7f) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: add per-call memory read-only mode via `memory.options.readOnly`.
+
+  When `readOnly` is enabled, the agent still reads conversation context and working memory, but skips memory writes for the current call.
+
+  What changes in read-only mode:
+  - Conversation message persistence is disabled.
+  - Step persistence/checkpoint writes are disabled.
+  - Background input persistence for context hydration is disabled.
+  - Working memory write tools are disabled (`update_working_memory`, `clear_working_memory`).
+  - Read-only tool remains available (`get_working_memory`).
+
+  `@voltagent/server-core` now accepts `memory.options.readOnly` in request schema/options parsing.
+
+  ### Before
+
+  ```ts
+  await agent.generateText("Summarize this", {
+    memory: {
+      userId: "user-123",
+      conversationId: "conv-456",
+    },
+  });
+  // reads + writes memory
+  ```
+
+  ### After
+
+  ```ts
+  await agent.generateText("Summarize this", {
+    memory: {
+      userId: "user-123",
+      conversationId: "conv-456",
+      options: {
+        readOnly: true,
+      },
+    },
+  });
+  // reads memory only, no writes
+  ```
+
+- [#1142](https://github.com/VoltAgent/voltagent/pull/1142) [`0f7ee7c`](https://github.com/VoltAgent/voltagent/commit/0f7ee7cbebec0fac039928af8b0a3a58cfbba82a) Thanks [@SergioChan](https://github.com/SergioChan)! - fix(core): avoid duplicating stdout/stderr stream content in sandbox summary metadata
+
+## 2.6.6
+
+### Patch Changes
+
+- [`99680b1`](https://github.com/VoltAgent/voltagent/commit/99680b1a9e22e9e94019ef014734da898c493e6c) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: add runtime memory envelope (`options.memory`) and deprecate legacy top-level memory fields
+
+  ### What's New
+  - Added a preferred per-call memory envelope:
+    - `options.memory.conversationId` for conversation-scoped memory
+    - `options.memory.userId` for user-scoped memory
+    - `options.memory.options` for memory behavior overrides (`contextLimit`, `semanticMemory`, `conversationPersistence`)
+  - Kept legacy top-level fields for backward compatibility:
+    - `options.conversationId`, `options.userId`, `options.contextLimit`, `options.semanticMemory`, `options.conversationPersistence`
+  - Legacy fields are now marked deprecated in type/docs, and envelope values are preferred when both are provided.
+
+  ### Usage Examples
+
+  Legacy (still supported, deprecated):
+
+  ```ts
+  await agent.generateText("Hello", {
+    userId: "user-123",
+    conversationId: "conv-123",
+    contextLimit: 20,
+    semanticMemory: {
+      enabled: true,
+      semanticLimit: 5,
+    },
+    conversationPersistence: {
+      mode: "step",
+      debounceMs: 150,
+    },
+  });
+  ```
+
+  Preferred (new `memory` envelope):
+
+  ```ts
+  await agent.generateText("Hello", {
+    memory: {
+      userId: "user-123",
+      conversationId: "conv-123",
+      options: {
+        contextLimit: 20,
+        semanticMemory: {
+          enabled: true,
+          semanticLimit: 5,
+        },
+        conversationPersistence: {
+          mode: "step",
+          debounceMs: 150,
+        },
+      },
+    },
+  });
+  ```
+
+  ### Server and Resumable Stream Alignment
+  - `@voltagent/server-core` now accepts/documents the `options.memory` envelope in request schemas.
+  - Resumable stream identity resolution now reads `conversationId`/`userId` from `options.memory` first and falls back to legacy fields.
+  - Added tests for:
+    - parsing `options.memory` in server schemas
+    - resolving resumable stream keys from `options.memory`
+
+## 2.6.5
+
+### Patch Changes
+
+- [#1135](https://github.com/VoltAgent/voltagent/pull/1135) [`a447ca3`](https://github.com/VoltAgent/voltagent/commit/a447ca3228712edbf19f53979a0429c773cc4aa3) Thanks [@corners99](https://github.com/corners99)! - fix(core,ag-ui): guard double writer.close() and RUN_FINISHED after RUN_ERROR
+
+## 2.6.4
+
+### Patch Changes
+
+- [#1131](https://github.com/VoltAgent/voltagent/pull/1131) [`9a3ff6b`](https://github.com/VoltAgent/voltagent/commit/9a3ff6bf8c30016f7867d867a23ad5b180448073) Thanks [@omeraplak](https://github.com/omeraplak)! - fix(core): persist reasoning and tool parts across step checkpoint flushes (#1130)
+
+  When `conversationPersistence.mode = "step"` was used with tool calls, some checkpoint flows could
+  persist incomplete assistant messages and lose non-text parts in stored conversation history.
+
+  This update preserves complete assistant message parts during checkpoint merges and persistence
+  flushes, including reasoning, tool-call, tool-result, and text parts.
+
+  Regression coverage is expanded with end-to-end agent persistence tests against both LibSQL and
+  PostgreSQL backends to reduce the chance of similar regressions.
+
+- [#1123](https://github.com/VoltAgent/voltagent/pull/1123) [`13f4f40`](https://github.com/VoltAgent/voltagent/commit/13f4f40df980b5b114ea58b23e5683c8a1b208dc) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: prevent duplicate assistant message persistence during step checkpoints (#1121)
+
+  When `conversationPersistence.mode = "step"` flushed around tool results, the same assistant
+  response could be persisted multiple times with different `message_id` values. This created
+  duplicate assistant rows in memory and could surface downstream provider errors like duplicate
+  OpenAI reasoning item ids.
+
+  This update keeps a stable assistant response message id across step checkpoints and skips duplicate
+  step response payloads before buffering, so intermediate checkpoint flushes update the same memory
+  message instead of inserting new duplicates.
+
+## 2.6.3
+
+### Patch Changes
+
+- [#1123](https://github.com/VoltAgent/voltagent/pull/1123) [`527f2cf`](https://github.com/VoltAgent/voltagent/commit/527f2cf1bdbb1ef830f1567504ec7aa24881a84b) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: prevent duplicate assistant message persistence during step checkpoints (#1121)
+
+  When `conversationPersistence.mode = "step"` flushed around tool results, the same assistant
+  response could be persisted multiple times with different `message_id` values. This created
+  duplicate assistant rows in memory and could surface downstream provider errors like duplicate
+  OpenAI reasoning item ids.
+
+  This update keeps a stable assistant response message id across step checkpoints and skips duplicate
+  step response payloads before buffering, so intermediate checkpoint flushes update the same memory
+  message instead of inserting new duplicates.
+
+- [#1122](https://github.com/VoltAgent/voltagent/pull/1122) [`e03e1ec`](https://github.com/VoltAgent/voltagent/commit/e03e1ec582bdc3bde3b2872997a78a40bbcc2e04) Thanks [@omeraplak](https://github.com/omeraplak)! - Avoid reinitializing serverless observability remote exporters when the resolved VoltOps endpoint and headers are unchanged. This prevents unnecessary provider shutdown/recreation cycles that can surface as noisy "Processor shutdown" traces in long-lived serverless instances.
+
+  Adds a unit test to ensure repeated environment sync calls do not trigger duplicate `updateServerlessRemote` invocations when config is stable.
+
+## 2.6.2
+
+### Patch Changes
+
+- [#1117](https://github.com/VoltAgent/voltagent/pull/1117) [`8cb05dc`](https://github.com/VoltAgent/voltagent/commit/8cb05dc3880a59bc81f4013600edc20fa11e9a54) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: preserve user-defined `searchTools` and `callTool` when tool routing is enabled
+  - User-defined tools named `searchTools` or `callTool` now take precedence over internal tool-routing support tools.
+  - These tools are no longer silently filtered from routing pool/state just because of their names.
+  - `toolRouting: false` no longer fails for user-defined tools that reuse those names.
+
+## 2.6.1
+
+### Patch Changes
+
+- [#1103](https://github.com/VoltAgent/voltagent/pull/1103) [`edd7181`](https://github.com/VoltAgent/voltagent/commit/edd718147e0493cebd2ee5145d239577ee73139b) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: preserve getter-based `fullStream` tee behavior after startup probing in `streamText`/`streamObject`
+
+  This prevents `TypeError [ERR_INVALID_STATE]: Invalid state: ReadableStream is locked` when SDK consumers iterate `result.fullStream` while other result accessors (such as `result.text` or UI stream helpers) are also consuming the stream.
+
+## 2.6.0
+
+### Minor Changes
+
+- [#1100](https://github.com/VoltAgent/voltagent/pull/1100) [`314ed40`](https://github.com/VoltAgent/voltagent/commit/314ed4096de7c4e1da551a5716fcd21690db3c1a) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: add workflow observer/watch APIs for stream results
+
+  ### What's New
+  - Added run-level observer APIs on `WorkflowStreamResult`:
+    - `watch(cb)`
+    - `watchAsync(cb)`
+    - `observeStream()`
+    - `streamLegacy()`
+  - These APIs are now available on:
+    - `workflow.stream(...)`
+    - `workflow.timeTravelStream(...)`
+    - resumed stream results returned from `.resume(...)`
+  - Added test coverage for event ordering, unsubscribe behavior, multiple watchers, callback isolation, and `observeStream()` close semantics.
+
+  ### SDK Example
+
+  ```ts
+  const stream = workflow.stream({ value: 3 });
+
+  const unwatch = stream.watch((event) => {
+    console.log("[watch]", event.type, event.from);
+  });
+
+  const unwatchAsync = await stream.watchAsync(async (event) => {
+    if (event.type === "workflow-error") {
+      await notifyOps(event);
+    }
+  });
+
+  const reader = stream.observeStream().getReader();
+  const observerTask = (async () => {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      console.log("[observeStream]", value.type);
+    }
+  })();
+
+  for await (const event of stream) {
+    console.log("[main iterator]", event.type);
+  }
+
+  unwatch();
+  unwatchAsync();
+  await observerTask;
+
+  const state = await stream.streamLegacy().getWorkflowState();
+  console.log("final status:", state?.status);
+  ```
+
+  ### Time Travel Stream Example
+
+  ```ts
+  const replayStream = workflow.timeTravelStream({
+    executionId: sourceExecutionId,
+    stepId: "step-approval",
+  });
+
+  const stopReplayWatch = replayStream.watch((event) => {
+    console.log("[replay]", event.type, event.from);
+  });
+
+  for await (const event of replayStream) {
+    console.log("[replay iterator]", event.type);
+  }
+
+  stopReplayWatch();
+  ```
+
+- [#1102](https://github.com/VoltAgent/voltagent/pull/1102) [`7f923d2`](https://github.com/VoltAgent/voltagent/commit/7f923d2e4032a39cdfa430469afbdeafaac39b1c) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: add workflow execution primitives (`bail`, `abort`, `getStepResult`, `getInitData`)
+
+  ### What's New
+
+  Step execution context now includes four new primitives:
+  - `bail(result?)`: complete the workflow early with a custom final result
+  - `abort()`: cancel the workflow immediately
+  - `getStepResult(stepId)`: get a prior step output directly (returns `null` if not available)
+  - `getInitData()`: get the original workflow input (stable across resume paths)
+
+  These primitives are available in all step contexts, including nested step flows.
+
+  ### Example: Early Complete with `bail`
+
+  ```ts
+  const workflow = createWorkflowChain({
+    id: "bail-demo",
+    input: z.object({ amount: z.number() }),
+    result: z.object({ status: z.string() }),
+  })
+    .andThen({
+      id: "risk-check",
+      execute: async ({ data, bail }) => {
+        if (data.amount > 10_000) {
+          bail({ status: "rejected" });
+        }
+        return { status: "approved" };
+      },
+    })
+    .andThen({
+      id: "never-runs-on-bail",
+      execute: async () => ({ status: "approved" }),
+    });
+  ```
+
+  ### Example: Cancel with `abort`
+
+  ```ts
+  const workflow = createWorkflowChain({
+    id: "abort-demo",
+    input: z.object({ requestId: z.string() }),
+    result: z.object({ done: z.boolean() }),
+  })
+    .andThen({
+      id: "authorization",
+      execute: async ({ abort }) => {
+        abort(); // terminal status: cancelled
+      },
+    })
+    .andThen({
+      id: "never-runs-on-abort",
+      execute: async () => ({ done: true }),
+    });
+  ```
+
+  ### Example: Use `getStepResult` + `getInitData`
+
+  ```ts
+  const workflow = createWorkflowChain({
+    id: "introspection-demo",
+    input: z.object({ userId: z.string(), value: z.number() }),
+    result: z.object({ total: z.number(), userId: z.string() }),
+  })
+    .andThen({
+      id: "step-1",
+      execute: async ({ data }) => ({ partial: data.value + 1 }),
+    })
+    .andThen({
+      id: "step-2",
+      execute: async ({ getStepResult, getInitData }) => {
+        const s1 = getStepResult<{ partial: number }>("step-1");
+        const init = getInitData();
+
+        return {
+          total: (s1?.partial ?? 0) + init.value,
+          userId: init.userId,
+        };
+      },
+    });
+  ```
+
+## 2.5.0
+
+### Minor Changes
+
+- [#1097](https://github.com/VoltAgent/voltagent/pull/1097) [`e15bb6e`](https://github.com/VoltAgent/voltagent/commit/e15bb6e6584e179b1a69925b597557402d957325) Thanks [@omeraplak](https://github.com/omeraplak)! - Add `startAsync()` to workflow and workflow chain APIs for fire-and-forget execution.
+
+  `startAsync()` starts a workflow run in the background and returns `{ executionId, workflowId, startAt }` immediately. The run keeps existing execution semantics, respects provided `executionId`, and persists terminal states in memory for later inspection.
+
+  Also adds workflow documentation updates with `startAsync()` usage examples in the workflow overview and streaming docs.
+
+- [#1099](https://github.com/VoltAgent/voltagent/pull/1099) [`160e60b`](https://github.com/VoltAgent/voltagent/commit/160e60b29603146211b51a7962ad770202feacb5) Thanks [@omeraplak](https://github.com/omeraplak)! - Add workflow time-travel and deterministic replay APIs.
+
+  New APIs:
+  - `workflow.timeTravel(options)`
+  - `workflow.timeTravelStream(options)`
+  - `workflowChain.timeTravel(options)`
+  - `workflowChain.timeTravelStream(options)`
+
+  `timeTravel` replays a historical execution from a selected step with a new execution ID, preserving the original execution history. Replay runs can optionally override selected-step input (`inputData`), resume payload (`resumeData`), and shared workflow state (`workflowStateOverride`).
+
+  Replay lineage metadata is now persisted on workflow state records:
+  - `replayedFromExecutionId`
+  - `replayFromStepId`
+
+  New public type exports from `@voltagent/core` include `WorkflowTimeTravelOptions`.
+
+  Also adds workflow documentation and usage examples for deterministic replay in overview, suspend/resume, and streaming docs.
+
+  Adds REST API documentation for replay endpoint `POST /workflows/:id/executions/:executionId/replay`, including request/response details and both cURL and JavaScript (`fetch`) code examples for default replay and replay with overrides (`inputData`, `resumeData`, `workflowStateOverride`).
+
+- [#1098](https://github.com/VoltAgent/voltagent/pull/1098) [`b610ec6`](https://github.com/VoltAgent/voltagent/commit/b610ec6ae335980e73f8a144e3e8a509e9da8265) Thanks [@omeraplak](https://github.com/omeraplak)! - Add workflow restart and crash-recovery APIs.
+
+  New APIs:
+  - `workflow.restart(executionId, options?)`
+  - `workflow.restartAllActive()`
+  - `workflowChain.restart(executionId, options?)`
+  - `workflowChain.restartAllActive()`
+  - `WorkflowRegistry.restartWorkflowExecution(workflowId, executionId, options?)`
+  - `WorkflowRegistry.restartAllActiveWorkflowRuns(options?)`
+
+  The workflow runtime now persists running checkpoints during execution, including step progress, shared workflow state, context, and usage snapshots, so interrupted runs in `running` state can be recovered deterministically.
+
+  New public types are now exported from `@voltagent/core` for consumer annotations, including `WorkflowRestartAllResult` and `WorkflowRestartCheckpoint`.
+
+  Also adds docs for restart/crash-recovery usage under workflow overview and suspend/resume docs.
+
+## 2.4.5
+
+### Patch Changes
+
+- [#1088](https://github.com/VoltAgent/voltagent/pull/1088) [`bb7f3f9`](https://github.com/VoltAgent/voltagent/commit/bb7f3f9fba9ddf9264f0d599a3336253856b204a) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: preserve stream output after startup probe on ReadableStream providers
+
+  `Agent.streamText()` and `Agent.streamObject()` now probe stream startup using a tee'd branch instead of consuming and cancelling the original `fullStream`.
+
+  This prevents early stream interruption where some providers could emit reasoning events and then terminate before forwarding final `text-delta` output to consumers.
+
+## 2.4.4
+
+### Patch Changes
+
+- [#1085](https://github.com/VoltAgent/voltagent/pull/1085) [`f275daf`](https://github.com/VoltAgent/voltagent/commit/f275dafffa16e80deba391ce015fba6f6d6cd876) Thanks [@omeraplak](https://github.com/omeraplak)! - Fix workflow execution filtering by persisted metadata across adapters.
+  - Persist `options.metadata` on workflow execution state so `/workflows/executions` filters can match tenant/user metadata.
+  - Preserve existing execution metadata when updating cancelled/error workflow states.
+  - Accept `options.metadata` in server workflow execution request schema.
+  - Fix LibSQL and Cloudflare D1 JSON metadata query comparisons for `metadata` and `metadata.<key>` filters.
+
+- [#1084](https://github.com/VoltAgent/voltagent/pull/1084) [`95ad610`](https://github.com/VoltAgent/voltagent/commit/95ad61091f0f42961b2546457d858e590fd4dfa3) Thanks [@omeraplak](https://github.com/omeraplak)! - Add stream attach support for in-progress workflow executions.
+  - Add `GET /workflows/:id/executions/:executionId/stream` to attach to an active workflow SSE stream.
+  - Add replay support for missed SSE events via `fromSequence` and `Last-Event-ID`.
+  - Keep `POST /workflows/:id/stream` behavior unchanged for starting new executions.
+  - Ensure streamed workflow resume uses a fresh suspend controller so attach clients continue receiving events after resume.
+
+## 2.4.3
+
+### Patch Changes
+
+- [#1078](https://github.com/VoltAgent/voltagent/pull/1078) [`fbce8aa`](https://github.com/VoltAgent/voltagent/commit/fbce8aa0dbadf50d7e19ec54ab156a2fa86170c0) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: persist workflow context mutations across steps and downstream agents/tools
+
+  Workflows now consistently use the execution context map when building step state.
+  This ensures context written in one step is visible in later steps and in `andAgent` calls.
+
+  Also aligns workflow event/stream context payloads with the normalized runtime context.
+
+## 2.4.2
+
+### Patch Changes
+
+- [#1072](https://github.com/VoltAgent/voltagent/pull/1072) [`42be052`](https://github.com/VoltAgent/voltagent/commit/42be0522175449ffa1e61181fda6f3e80beb1653) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: auto-register standalone Agent VoltOps client for remote observability export
+  - When an `Agent` is created with `voltOpsClient` and no global client is registered, the agent now seeds `AgentRegistry` with that client.
+  - This enables remote OTLP trace/log exporters that resolve credentials via global registry in standalone `new Agent(...)` setups (without `new VoltAgent(...)`).
+  - Existing global client precedence is preserved; agent-level client does not override an already configured global client.
+  - Added coverage in `client-priority.spec.ts` for both auto-register and non-override scenarios.
+
+- [#1064](https://github.com/VoltAgent/voltagent/pull/1064) [`047ff70`](https://github.com/VoltAgent/voltagent/commit/047ff70a8c47eb22748ff71f3b50b1e03ca7d4df) Thanks [@omeraplak](https://github.com/omeraplak)! - Add multi-step loop bodies for `andDoWhile` and `andDoUntil`.
+  - Loop steps now accept either a single `step` or a sequential `steps` array.
+  - When `steps` is provided, each iteration runs the steps in order and feeds each output into the next step.
+  - Workflow step serialization now includes loop `subSteps` when a loop has multiple steps.
+  - Added runtime and type tests for chained loop steps.
+
+## 2.4.1
+
+### Patch Changes
+
+- [#1051](https://github.com/VoltAgent/voltagent/pull/1051) [`b0482cb`](https://github.com/VoltAgent/voltagent/commit/b0482cb16e3c2aff786581a1291737f772e1d19d) Thanks [@omeraplak](https://github.com/omeraplak)! - Fix workspace skill prompt injection and guidance for skill access tools.
+  - Change activated skill prompt injection to include metadata only (`name`, `id`, `description`) instead of embedding full `SKILL.md` instruction bodies.
+  - Clarify workspace skills system prompt so agents use workspace skill tools for skill access and avoid sandbox commands like `execute_command`, `ls /skills`, or `cat /skills/...`.
+
+- [#1067](https://github.com/VoltAgent/voltagent/pull/1067) [`f36545c`](https://github.com/VoltAgent/voltagent/commit/f36545c63727e1ae4e52b991e7080747e2988ccc) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: persist conversation progress incrementally during multi-step runs
+  - Added step-level conversation persistence checkpoints so completed steps are no longer only saved at turn finish.
+  - Tool completion steps (`tool-result` / `tool-error`) now trigger immediate persistence flushes in step mode.
+  - Added configurable agent persistence options:
+    - `conversationPersistence.mode` (`"step"` or `"finish"`)
+    - `conversationPersistence.debounceMs`
+    - `conversationPersistence.flushOnToolResult`
+  - Added global VoltAgent default `agentConversationPersistence` and wiring to registered agents.
+
+- [#1059](https://github.com/VoltAgent/voltagent/pull/1059) [`ec82442`](https://github.com/VoltAgent/voltagent/commit/ec824427858858fa63c8cfeb3b911f943c23ce71) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: add persisted feedback-provided markers for message feedback metadata
+  - `AgentFeedbackMetadata` now supports `provided`, `providedAt`, and `feedbackId`.
+  - Added `Agent.isFeedbackProvided(...)` and `Agent.isMessageFeedbackProvided(...)` helpers.
+  - Added `agent.markFeedbackProvided(...)` to persist a feedback-submitted marker on a stored message so feedback UI can stay hidden after memory reloads.
+  - Added `result.feedback.markFeedbackProvided(...)` and `result.feedback.isProvided()` helper methods for SDK usage.
+  - Updated server response schema to include the new feedback metadata fields.
+
+  ```ts
+  const result = await agent.generateText("How was this answer?", {
+    userId: "user-1",
+    conversationId: "conv-1",
+    feedback: true,
+  });
+
+  if (result.feedback && !result.feedback.isProvided()) {
+    // call after your feedback ingestion succeeds
+    await result.feedback.markFeedbackProvided({
+      feedbackId: "fb_123", // optional
+    });
+  }
+  ```
+
+- [#1051](https://github.com/VoltAgent/voltagent/pull/1051) [`b0482cb`](https://github.com/VoltAgent/voltagent/commit/b0482cb16e3c2aff786581a1291737f772e1d19d) Thanks [@omeraplak](https://github.com/omeraplak)! - Enable workspace skills prompt injection by default when an agent has a workspace with skills configured.
+  - Agents now auto-compose a workspace skills prompt hook by default.
+  - Added `workspaceSkillsPrompt` to `AgentOptions` to customize (`WorkspaceSkillsPromptOptions`), force (`true`), or disable (`false`) prompt injection.
+  - When a custom `hooks.onPrepareMessages` is provided, it now composes with the default workspace skills prompt hook unless `workspaceSkillsPrompt` is explicitly set to `false`.
+  - Updated workspace skills docs and the `examples/with-workspace` sample to document and use the new behavior.
+
+- [#1051](https://github.com/VoltAgent/voltagent/pull/1051) [`b0482cb`](https://github.com/VoltAgent/voltagent/commit/b0482cb16e3c2aff786581a1291737f772e1d19d) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: improve workspace skill compatibility for third-party `SKILL.md` files that do not declare file allowlists in frontmatter.
+  - Infer `references`, `scripts`, and `assets` allowlists from relative Markdown links in skill instructions when explicit frontmatter arrays are missing.
+  - This enables skills like `microsoft/playwright-cli` (installed via `npx skills add ...`) to read linked reference files through workspace skill tools without manual metadata rewrites.
+
+- [#1066](https://github.com/VoltAgent/voltagent/pull/1066) [`9e5ef29`](https://github.com/VoltAgent/voltagent/commit/9e5ef29adbf8f710ce2a55910e781163c56ed8d2) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: improve `providerOptions` IntelliSense for provider-specific model settings
+  - `ProviderOptions` now includes typed option buckets for `openai`, `anthropic`, `google`, and `xai`.
+  - Existing top-level call option fields (`temperature`, `maxTokens`, `topP`, `frequencyPenalty`, `presencePenalty`, etc.) remain supported for backward compatibility.
+  - Added type-level coverage for provider-scoped options in the agent type tests.
+  - Updated docs to show provider-scoped `providerOptions` usage in agent, API endpoint, and UI integration examples.
+
+  ```ts
+  await agent.generateText("Draft a summary", {
+    temperature: 0.3,
+    providerOptions: {
+      openai: {
+        reasoningEffort: "medium",
+        textVerbosity: "low",
+      },
+      anthropic: {
+        sendReasoning: true,
+      },
+      google: {
+        thinkingConfig: {
+          thinkingBudget: 1024,
+        },
+      },
+      xai: {
+        reasoningEffort: "medium",
+      },
+    },
+  });
+  ```
+
+## 2.4.0
+
+### Minor Changes
+
+- [#1055](https://github.com/VoltAgent/voltagent/pull/1055) [`21891b4`](https://github.com/VoltAgent/voltagent/commit/21891b4574df7c771fb9b12f04402c2ffa1201bd) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: add tool-aware live-eval payloads and a deterministic tool-call accuracy scorer
+
+  ### What's New
+  - `@voltagent/core`
+    - Live eval payload now includes `messages`, `toolCalls`, and `toolResults`.
+    - If `toolCalls`/`toolResults` are not explicitly provided, they are derived from the normalized message/step chain.
+    - New exported eval types: `AgentEvalToolCall` and `AgentEvalToolResult`.
+  - `@voltagent/scorers`
+    - Added prebuilt `createToolCallAccuracyScorerCode` for deterministic tool evaluation.
+    - Supports both single-tool checks (`expectedTool`) and ordered tool-chain checks (`expectedToolOrder`).
+    - Supports strict and lenient matching modes.
+
+  ### Code Examples
+
+  Built-in tool-call scorer:
+
+  ```ts
+  import { createToolCallAccuracyScorerCode } from "@voltagent/scorers";
+
+  const toolOrderScorer = createToolCallAccuracyScorerCode({
+    expectedToolOrder: ["searchProducts", "checkInventory"],
+    strictMode: false,
+  });
+  ```
+
+  Custom scorer using `toolCalls` + `toolResults`:
+
+  ```ts
+  import { buildScorer } from "@voltagent/core";
+
+  interface ToolEvalPayload extends Record<string, unknown> {
+    toolCalls?: Array<{ toolName?: string }>;
+    toolResults?: Array<{ isError?: boolean; error?: unknown }>;
+  }
+
+  const toolExecutionHealthScorer = buildScorer<ToolEvalPayload, Record<string, unknown>>({
+    id: "tool-execution-health",
+    label: "Tool Execution Health",
+  })
+    .score(({ payload }) => {
+      const toolCalls = payload.toolCalls ?? [];
+      const toolResults = payload.toolResults ?? [];
+
+      const failedResults = toolResults.filter(
+        (result) => result.isError === true || Boolean(result.error)
+      );
+      const completionRatio =
+        toolCalls.length === 0 ? 1 : Math.min(toolResults.length / toolCalls.length, 1);
+
+      return {
+        score: Math.max(0, completionRatio - failedResults.length * 0.25),
+        metadata: {
+          toolCallCount: toolCalls.length,
+          toolResultCount: toolResults.length,
+          failedResultCount: failedResults.length,
+        },
+      };
+    })
+    .build();
+  ```
+
+- [#1054](https://github.com/VoltAgent/voltagent/pull/1054) [`3556385`](https://github.com/VoltAgent/voltagent/commit/3556385f207de8c669b878ccea8257a421e15c0f) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: add `onToolError` hook for customizing tool error payloads before serialization
+
+  Example:
+
+  ```ts
+  import { Agent, createHooks } from "@voltagent/core";
+
+  const agent = new Agent({
+    name: "Assistant",
+    instructions: "Use tools when needed.",
+    model: "openai/gpt-4o-mini",
+    hooks: createHooks({
+      onToolError: async ({ originalError, error }) => {
+        const maybeAxios = (originalError as any).isAxiosError === true;
+        if (!maybeAxios) {
+          return;
+        }
+
+        return {
+          output: {
+            error: true,
+            name: error.name,
+            message: originalError.message,
+            code: (originalError as any).code,
+            status: (originalError as any).response?.status,
+          },
+        };
+      },
+    }),
+  });
+  ```
+
+### Patch Changes
+
+- [#1052](https://github.com/VoltAgent/voltagent/pull/1052) [`156c98e`](https://github.com/VoltAgent/voltagent/commit/156c98e738c0e86dc9fc2dc4d55ee48c8e1e2576) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: expose workspace in tool execution context - #1046
+  - Add `workspace?: Workspace` to `OperationContext`, so custom tools can access `options.workspace` during tool calls.
+  - Wire agent operation context creation to attach the configured workspace automatically.
+  - Add regression coverage showing a tool call can read workspace filesystem content and fetch sandbox output in the same execution.
+
+- [#1058](https://github.com/VoltAgent/voltagent/pull/1058) [`480981a`](https://github.com/VoltAgent/voltagent/commit/480981afe136b575d2ba6d943924dddc5e07da44) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: make workspace toolkit schemas compatible with Zod v4 record handling - #1043
+
+  ### What Changed
+  - Updated workspace toolkit input schemas to avoid single-argument `z.record(...)` usage that can fail in Zod v4 JSON schema conversion paths.
+  - `workspace_sandbox.execute_command` now uses `z.record(z.string(), z.string())` for `env`.
+  - `workspace_index_content` now uses `z.record(z.string(), z.unknown())` for `metadata`.
+
+  ### Why
+
+  With `@voltagent/core` + `zod@4`, some workspace toolkit flows could fail at runtime with:
+
+  `Cannot read properties of undefined (reading '_zod')`
+
+  This patch ensures built-in workspace toolkits (such as sandbox and search indexing) work reliably across supported Zod versions.
+
+## 2.3.8
+
+### Patch Changes
+
+- [#1044](https://github.com/VoltAgent/voltagent/pull/1044) [`bbe0058`](https://github.com/VoltAgent/voltagent/commit/bbe0058974bc4cc05faab4ff4cdcdf18d3e681c5) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: include instructions from dynamic toolkits in system prompt generation - #1042
+
+  When `tools` is defined dynamically and returns toolkit objects with `addInstructions: true`, those toolkit instructions are now appended to the system prompt for that execution.
+
+  ### What changed
+  - Resolved dynamic tools before system prompt assembly so runtime toolkit metadata is available during prompt enrichment.
+  - Passed runtime toolkits into system message enrichment (`getSystemMessage`/`enrichInstructions`) instead of only using statically registered toolkits.
+  - Merged static + runtime toolkit instructions with toolkit-name de-duplication.
+  - Added regression coverage for async dynamic toolkit instructions.
+
+  ### Impact
+  - Dynamic toolkit guidance is now honored consistently in prompt construction.
+  - Behavior now matches static toolkit instruction handling.
+
+- [#1048](https://github.com/VoltAgent/voltagent/pull/1048) [`bdb2113`](https://github.com/VoltAgent/voltagent/commit/bdb2113c61e3370df6d921abc6f6eafc1f92a938) Thanks [@chrisisagile](https://github.com/chrisisagile)! - Fix workflow state persistence for userId/conversationId and make resume robust when input is missing by falling back to workflow-start event input.
+
+## 2.3.7
+
+### Patch Changes
+
+- [#1040](https://github.com/VoltAgent/voltagent/pull/1040) [`5e54d3b`](https://github.com/VoltAgent/voltagent/commit/5e54d3b54e2823479788617ce0a1bb5211260f9b) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: add multi-tenant filters to workflow execution listing (`/workflows/executions`)
+
+  You can now filter workflow execution history by `userId` and metadata fields in addition to
+  existing filters (`workflowId`, `status`, `from`, `to`, `limit`, `offset`).
+
+  ### What's New
+  - Added `userId` filter support for workflow run queries.
+  - Added metadata filtering support:
+    - `metadata` as URL-encoded JSON object
+    - `metadata.<key>` query params (for example: `metadata.tenantId=acme`)
+  - Added status aliases for compatibility:
+    - `success` -> `completed`
+    - `pending` -> `running`
+  - Implemented consistently across storage adapters:
+    - In-memory
+    - PostgreSQL
+    - LibSQL
+    - Supabase
+    - Cloudflare D1
+    - Managed Memory (`@voltagent/voltagent-memory`)
+  - Updated server docs and route descriptions to include new filters.
+
+  ### TypeScript Example
+
+  ```ts
+  const params = new URLSearchParams({
+    workflowId: "order-approval",
+    status: "completed",
+    userId: "user-123",
+    "metadata.tenantId": "acme",
+    "metadata.region": "eu",
+    limit: "20",
+    offset: "0",
+  });
+
+  const response = await fetch(`http://localhost:3141/workflows/executions?${params.toString()}`);
+  const data = await response.json();
+  ```
+
+  ### cURL Examples
+
+  ```bash
+  # Filter by workflow + user + metadata key
+  curl "http://localhost:3141/workflows/executions?workflowId=order-approval&userId=user-123&metadata.tenantId=acme&status=completed&limit=20&offset=0"
+  ```
+
+  ```bash
+  # Filter by metadata JSON object (URL-encoded)
+  curl "http://localhost:3141/workflows/executions?metadata=%7B%22tenantId%22%3A%22acme%22%2C%22region%22%3A%22eu%22%7D"
+  ```
+
+## 2.3.6
+
+### Patch Changes
+
+- [#1034](https://github.com/VoltAgent/voltagent/pull/1034) [`b65b342`](https://github.com/VoltAgent/voltagent/commit/b65b342e17804448a6f3cf0c21966dbc02242086) Thanks [@klakpin](https://github.com/klakpin)! - fix(core): resolve race condition with concurrent tool spans
+
+  Fixed a race condition where tools running in parallel would overwrite each other's
+  parentToolSpan in the shared systemContext. The fix passes parentToolSpan through
+  execution options instead of systemContext, ensuring each tool receives its unique
+  span. Backward compatibility is maintained by checking both options and systemContext.
+
+- [#1035](https://github.com/VoltAgent/voltagent/pull/1035) [`e7b301a`](https://github.com/VoltAgent/voltagent/commit/e7b301a7fbb646f2f50c19014b5fbb4004044022) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: forward workspace runtime context to sandbox, search, and skills operations
+
+  ### What's New
+
+  Workspace runtime context is now consistently propagated across workspace toolkits and internals, which enables tenant-aware routing patterns.
+  - `WorkspaceSandboxExecuteOptions` now includes `operationContext`.
+  - `execute_command` now forwards `operationContext` to `workspace.sandbox.execute(...)`.
+  - Search operations now accept/forward filesystem call context in indexing and query flows.
+  - Skills operations now accept/forward context in discovery, indexing, loading, activation, deactivation, search, and file reads.
+  - Skills `rootPaths` resolver now receives `operationContext` for dynamic root resolution.
+
+  ### Multi-tenant workspace example (filesystem + search + skills)
+
+  ```ts
+  import { Agent, NodeFilesystemBackend, Workspace } from "@voltagent/core";
+
+  const workspace = new Workspace({
+    filesystem: {
+      backend: ({ operationContext }) => {
+        const tenantId = String(operationContext?.context.get("tenantId") ?? "default");
+        return new NodeFilesystemBackend({
+          rootDir: `./.workspace/${tenantId}`,
+        });
+      },
+    },
+    search: {
+      autoIndexPaths: [{ path: "/", glob: "**/*.md" }],
+    },
+    skills: {
+      rootPaths: async ({ operationContext }) => {
+        const tenantId = String(operationContext?.context.get("tenantId") ?? "default");
+        return ["/skills/common", `/skills/tenants/${tenantId}`];
+      },
+    },
+  });
+
+  const agent = new Agent({
+    name: "tenant-aware-agent",
+    model,
+    workspace,
+  });
+
+  await agent.generateText("Search tenant docs and use relevant skills", {
+    context: new Map([["tenantId", "acme"]]),
+  });
+  ```
+
+  ### Tenant-aware remote sandbox routing example (E2B/Daytona)
+
+  ```ts
+  import type {
+    WorkspaceSandbox,
+    WorkspaceSandboxExecuteOptions,
+    WorkspaceSandboxResult,
+  } from "@voltagent/core";
+
+  class TenantSandboxRouter implements WorkspaceSandbox {
+    name = "tenant-router";
+    private readonly sandboxes = new Map<string, WorkspaceSandbox>();
+
+    constructor(private readonly factory: (tenantId: string) => WorkspaceSandbox) {}
+
+    async execute(options: WorkspaceSandboxExecuteOptions): Promise<WorkspaceSandboxResult> {
+      const tenantId = String(options.operationContext?.context.get("tenantId") ?? "default");
+
+      let sandbox = this.sandboxes.get(tenantId);
+      if (!sandbox) {
+        sandbox = this.factory(tenantId);
+        this.sandboxes.set(tenantId, sandbox);
+      }
+
+      return sandbox.execute(options);
+    }
+  }
+  ```
+
+  If you call `workspace.sandbox.execute(...)` directly (outside toolkit execution), pass `operationContext` explicitly when you need tenant/account routing.
+
+## 2.3.5
+
+### Patch Changes
+
+- [#1025](https://github.com/VoltAgent/voltagent/pull/1025) [`c783943`](https://github.com/VoltAgent/voltagent/commit/c783943fa165734fcadabbd0c6ce12212b3a5969) Thanks [@omeraplak](https://github.com/omeraplak)! - feat: introduce experimental Workspace support with filesystem, sandbox execution, search indexing, and skill discovery; add global workspace defaults and optional sandbox providers (E2B/Daytona). - #1008
+
+  Example:
+
+  ```ts
+  import { Agent, Workspace, LocalSandbox, NodeFilesystemBackend } from "@voltagent/core";
+
+  const workspace = new Workspace({
+    id: "support-workspace",
+    operationTimeoutMs: 30_000,
+    filesystem: {
+      backend: new NodeFilesystemBackend({
+        rootDir: "./.workspace",
+      }),
+    },
+    sandbox: new LocalSandbox({
+      rootDir: "./.sandbox",
+      isolation: { provider: "detect" },
+      cleanupOnDestroy: true,
+    }),
+    search: {
+      autoIndexPaths: ["/notes", "/tickets"],
+    },
+    skills: {
+      rootPaths: ["/skills"],
+    },
+  });
+
+  const agent = new Agent({
+    name: "support-agent",
+    model,
+    instructions: "Use workspace tools to review tickets and summarize findings.",
+    workspace,
+    workspaceToolkits: {
+      filesystem: {
+        toolPolicies: {
+          tools: { write_file: { needsApproval: true } },
+        },
+      },
+    },
+  });
+
+  const { text } = await agent.generateText(
+    [
+      "Scan /tickets and /notes.",
+      "Use workspace_search to find urgent issues from the last week.",
+      "Summarize the top 3 risks and include file paths as citations.",
+    ].join("\n"),
+    { maxSteps: 40 }
+  );
+  ```
+
+## 2.3.4
+
+### Patch Changes
+
+- [#1020](https://github.com/VoltAgent/voltagent/pull/1020) [`d751955`](https://github.com/VoltAgent/voltagent/commit/d751955a69b2aedb6082a377fc0aa0799e4bf05c) Thanks [@chrisisagile](https://github.com/chrisisagile)! - Drop orphan reasoning parts when tool-only messages are sanitized.
+  Fixes #1019.
+
+- [#1022](https://github.com/VoltAgent/voltagent/pull/1022) [`48d94af`](https://github.com/VoltAgent/voltagent/commit/48d94af243f8fbd37cb92fa3803eb877208ac34c) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: keep streaming message ids consistent with memory by emitting `messageId` on start/start-step chunks and using it for UI stream mapping (leaving text-part ids intact).
+
 ## 2.3.3
 
 ### Patch Changes

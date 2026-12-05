@@ -48,6 +48,9 @@ describe.sequential("LibSQLMemoryAdapter - Advanced Behavior", () => {
           workflow_id: "workflow-1",
           workflow_name: "Workflow 1",
           status: "completed",
+          input: '{"requestId":"req-1"}',
+          context: '[["tenantId","acme"]]',
+          workflow_state: '{"phase":"done"}',
           suspension: null,
           events: null,
           output: null,
@@ -66,22 +69,32 @@ describe.sequential("LibSQLMemoryAdapter - Advanced Behavior", () => {
       status: "completed",
       from: new Date("2024-01-01T00:00:00Z"),
       to: new Date("2024-01-03T00:00:00Z"),
+      userId: "user-1",
+      metadata: { tenantId: "acme" },
       limit: 5,
       offset: 2,
     });
 
     expect(result).toHaveLength(1);
+    expect(result[0]?.input).toEqual({ requestId: "req-1" });
+    expect(result[0]?.context).toEqual([["tenantId", "acme"]]);
+    expect(result[0]?.workflowState).toEqual({ phase: "done" });
     expect(mockExecute).toHaveBeenCalledTimes(1);
     const { sql, args } = mockExecute.mock.calls[0][0];
     expect(sql).toContain("workflow_id = ?");
     expect(sql).toContain("status = ?");
     expect(sql).toContain("created_at >=");
+    expect(sql).toContain("user_id = ?");
+    expect(sql).toContain("json_extract(metadata, ?) = json_extract(json(?), '$')");
     expect(sql).toContain("ORDER BY created_at DESC");
     expect(args).toEqual([
       "workflow-1",
       "completed",
       "2024-01-01T00:00:00.000Z",
       "2024-01-03T00:00:00.000Z",
+      "user-1",
+      '$."tenantId"',
+      '"acme"',
       5,
       2,
     ]);

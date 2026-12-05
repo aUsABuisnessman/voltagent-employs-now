@@ -96,6 +96,7 @@ export class AgentTraceContext {
     const isSubagent = !!parentSpan && !isWorkflowParent && !!explicitParentAgentId;
     const parentAgentId = isSubagent ? explicitParentAgentId : undefined;
     const parentAgentName = isSubagent ? resolvedParent?.agentInfo?.name : undefined;
+    const linkedSpan = parentSpan ? undefined : this.resolveLinkedSpan();
 
     // Store common attributes once - these will be inherited by all child spans
     const commonAttributes: Record<string, any> = {
@@ -166,6 +167,17 @@ export class AgentTraceContext {
             "voltagent.is_subagent": true,
           }),
         },
+        links: linkedSpan
+          ? [
+              {
+                context: linkedSpan.spanContext(),
+                attributes: {
+                  "link.type": "ambient-parent",
+                  "link.source": "active-context",
+                },
+              },
+            ]
+          : undefined,
       },
       parentContext,
     );
@@ -529,6 +541,15 @@ export class AgentTraceContext {
     return undefined;
   }
 
+  private resolveLinkedSpan(): Span | undefined {
+    const activeSpan = trace.getSpan(context.active());
+    if (!activeSpan) {
+      return undefined;
+    }
+
+    return activeSpan;
+  }
+
   /**
    * Get the active context for manual context propagation
    */
@@ -558,6 +579,11 @@ export function addModelAttributesToSpan(
 
   // Model name
   span.setAttribute("ai.model.name", modelName);
+  const provider =
+    typeof modelName === "string" && modelName.includes("/") ? modelName.split("/")[0] : undefined;
+  if (provider) {
+    span.setAttribute("ai.model.provider", provider);
+  }
 
   // AI SDK CallSettings - use options directly, then providerOptions, then defaults
   const temperature =

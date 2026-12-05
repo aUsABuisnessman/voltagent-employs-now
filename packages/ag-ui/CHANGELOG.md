@@ -1,5 +1,51 @@
 # @voltagent/ag-ui
 
+## 1.0.8
+
+### Patch Changes
+
+- [#1352](https://github.com/VoltAgent/voltagent/pull/1352) [`4f50e75`](https://github.com/VoltAgent/voltagent/commit/4f50e75ebd44bdb74f10583f98c314a6a04c6643) Thanks [@nuthalapativarun](https://github.com/nuthalapativarun)! - Add README documentation
+
+## 1.0.7
+
+### Patch Changes
+
+- [#1137](https://github.com/VoltAgent/voltagent/pull/1137) [`bb6e9b1`](https://github.com/VoltAgent/voltagent/commit/bb6e9b1e3d81e21dd885a24dc0863b67d249f3b6) Thanks [@corners99](https://github.com/corners99)! - feat(ag-ui): add ACTIVITY_SNAPSHOT and ACTIVITY_DELTA event support
+
+## 1.0.6
+
+### Patch Changes
+
+- [#1149](https://github.com/VoltAgent/voltagent/pull/1149) [`19c4fcf`](https://github.com/VoltAgent/voltagent/commit/19c4fcfc10ba0908e47c482b17355715c7467da3) Thanks [@corners99](https://github.com/corners99)! - fix: use `input` instead of `args` for tool-call parts in message conversion
+
+  When converting CopilotKit assistant messages with tool calls to VoltAgent format,
+  the adapter was setting `args` on tool-call parts. The AI SDK's `ToolCallPart`
+  interface expects `input`, causing the Anthropic provider to send `undefined` as
+  the tool_use input — rejected by the API with:
+
+  "messages.N.content.N.tool_use.input: Input should be a valid dictionary"
+
+## 1.0.5
+
+### Patch Changes
+
+- [#1135](https://github.com/VoltAgent/voltagent/pull/1135) [`a447ca3`](https://github.com/VoltAgent/voltagent/commit/a447ca3228712edbf19f53979a0429c773cc4aa3) Thanks [@corners99](https://github.com/corners99)! - fix(core,ag-ui): guard double writer.close() and RUN_FINISHED after RUN_ERROR
+
+## 1.0.4
+
+### Patch Changes
+
+- [#1074](https://github.com/VoltAgent/voltagent/pull/1074) [`e2793c1`](https://github.com/VoltAgent/voltagent/commit/e2793c1734fc9a388e13b920a913e47531f14f35) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: preserve assistant feedback metadata across AG-UI streams
+  - Map VoltAgent `message-metadata` stream chunks to AG-UI `CUSTOM` events, which are the protocol-native channel for application-specific metadata.
+  - Stop emitting legacy internal tool-result metadata markers from the adapter.
+  - Remove the legacy metadata marker filter from model-input message conversion.
+
+## 1.0.3
+
+### Patch Changes
+
+- [#1022](https://github.com/VoltAgent/voltagent/pull/1022) [`48d94af`](https://github.com/VoltAgent/voltagent/commit/48d94af243f8fbd37cb92fa3803eb877208ac34c) Thanks [@omeraplak](https://github.com/omeraplak)! - fix: keep streaming message ids consistent with memory by emitting `messageId` on start/start-step chunks and using it for UI stream mapping (leaving text-part ids intact).
+
 ## 1.0.2
 
 ### Patch Changes

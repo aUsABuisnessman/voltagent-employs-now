@@ -49,8 +49,9 @@ const memory = new Memory({
     enabled: true,
     model: "gpt-4o-mini", // default agent model
     systemPrompt: "Generate a short title (max 6 words).",
+    temperature: null, // optional; default is 0, use null to omit
     maxLength: 60,
-    maxOutputTokens: 24,
+    maxOutputTokens: 128, // optional; default is 32
   },
 });
 ```
@@ -59,6 +60,12 @@ Notes:
 
 - The agent's main model is used unless `generateTitle.model` is provided.
 - `generateTitle.model` accepts either a provider/model string or an AI SDK model instance.
+- Title generation sends `temperature: 0` by default. Set `generateTitle.temperature` to `null` to
+  omit the parameter for reasoning models such as OpenAI `o`-series and `gpt-5-mini`.
+- Reasoning models may need a higher `maxOutputTokens` value because reasoning tokens count toward
+  the output budget. Configure `generateTitle.maxOutputTokens` if the default `32` is too low.
+- If title generation fails, VoltAgent keeps the default conversation title and logs the cause at
+  `warn` level, including a hint to set `generateTitle.temperature` to `null` when appropriate.
 - Only the first user message is summarized.
 - If you create conversations manually via the Memory API, set `title` explicitly.
 
@@ -68,6 +75,9 @@ Notes:
 - VoltOps Observability consumes these records to render the Memory Explorer “Steps” tab and to correlate traces/logs with memory.
 - Adapters that implement the step APIs persist sub-agent activity alongside primary agent steps, so hierarchies stay visible.
 - If an adapter does not support steps, the console warns with “Conversation steps are not supported by this memory adapter.”
+- By default, agents checkpoint conversation progress during multi-step runs (`conversationPersistence.mode: "step"`).
+- Tool completion events (`tool-result`, `tool-error`) trigger immediate flushes by default (`flushOnToolResult: true`), reducing history loss risk on crashes or process interruption.
+- Use `conversationPersistence.mode: "finish"` if you want end-of-turn persistence only.
 
 ### Semantic Search (Optional)
 
@@ -82,6 +92,7 @@ Notes:
 - Three formats: Markdown template, JSON schema (Zod), or free-form
 - Two scopes: `conversation` (default) or `user`
 - Agent exposes tools: `get_working_memory`, `update_working_memory`, `clear_working_memory`
+- If `memory.options.readOnly: true` is set per call, only `get_working_memory` is exposed and memory writes are skipped
 
 ### Workflow State
 
@@ -95,11 +106,11 @@ Agents accept a `memory` option:
 ```ts
 import { Agent, Memory } from "@voltagent/core";
 
-// Default: in-memory storage (no persistence)
+// Default when omitted: built-in in-memory storage
 const agent1 = new Agent({
   name: "Assistant",
   model: "openai/gpt-4o-mini",
-  // memory: undefined // implicit default
+  // memory omitted (or undefined)
 });
 
 // Disable memory entirely
@@ -121,9 +132,21 @@ const agent3 = new Agent({
 });
 ```
 
+**`memory` option behavior**
+
+| Value                 | Behavior                                                                |
+| --------------------- | ----------------------------------------------------------------------- |
+| Omitted / `undefined` | Conversation memory is enabled with a built-in `InMemoryStorageAdapter` |
+| `false`               | Conversation memory is disabled                                         |
+| `new Memory({ ... })` | Conversation memory is enabled with your configured adapter             |
+
+For stateless sub-agents, set `memory: false` on each sub-agent explicitly.
+
+When a supervisor delegates to sub-agents, delegated messages are tagged with sub-agent metadata so supervisor memory reads can filter sub-agent records from parent conversation context.
+
 ### Global Defaults (VoltAgent)
 
-Set default memory instances once at the VoltAgent entrypoint. Defaults apply only when an agent or workflow does not specify `memory`. An explicit `memory: false` on an agent disables memory and bypasses defaults.
+Set default memory instances once at the VoltAgent entrypoint. Defaults apply only when an agent or workflow does not specify `memory`. If nothing is configured, VoltAgent still falls back to built-in in-memory storage. An explicit `memory: false` on an agent disables memory and bypasses defaults.
 
 ```ts
 import { Memory, VoltAgent } from "@voltagent/core";
@@ -151,12 +174,14 @@ new VoltAgent({
 
 ## Usage with User and Conversation IDs
 
-Provide `userId` and `conversationId` in generation calls to scope memory:
+Provide `memory.userId` and `memory.conversationId` in generation calls to scope memory:
 
 ```ts
 const response = await agent.generateText("What did we discuss yesterday?", {
-  userId: "user-123",
-  conversationId: "thread-abc",
+  memory: {
+    userId: "user-123",
+    conversationId: "thread-abc",
+  },
 });
 ```
 
@@ -223,12 +248,16 @@ const agent = new Agent({
 
 // Enable semantic search per call
 const result = await agent.generateText("What preferences did I mention?", {
-  userId: "user-123",
-  conversationId: "thread-abc",
-  semanticMemory: {
-    enabled: true,
-    semanticLimit: 5,
-    semanticThreshold: 0.7,
+  memory: {
+    userId: "user-123",
+    conversationId: "thread-abc",
+    options: {
+      semanticMemory: {
+        enabled: true,
+        semanticLimit: 5,
+        semanticThreshold: 0.7,
+      },
+    },
   },
 });
 ```
@@ -330,7 +359,9 @@ const agent = new Agent({
 
 // Pass tenant per request
 await agent.generateText("Query", {
-  userId: "user-123",
+  memory: {
+    userId: "user-123",
+  },
   context: { tenantId: "company-abc" }, // Different tenant = different data
 });
 ```
